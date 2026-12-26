@@ -1,0 +1,1 @@
+-O2 -march=i486 -std=gnu++98 -nostdinc++ -fno-exceptions -fno-rtti -c picview32.cpp -o VIEWER.O

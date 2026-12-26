@@ -1,0 +1,6 @@
+*.EXE binary
+*.BMP binary
+*.JPG binary
+*.png binary
+*.BAT text eol=crlf
+*.RSP text eol=crlf
