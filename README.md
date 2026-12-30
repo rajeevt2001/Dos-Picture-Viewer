@@ -22,6 +22,7 @@ It works in text modes too. This is 132x43 text:
 * **Color palette change on every scanline:** the 16-color palette is rewritten line by line, so each line can have its own colors. Only the colors change, never the monitor timing.
 * **Aspect ratios:** 4:3, 16:10 and 16:9 views.
 * **Dithering**, zoom, rotation, full screen, picture information and a slideshow.
+* **Two skins for the graphics modes:** Skin 1 has small smooth letters. Skin 2 looks like a text-mode program, with the 8x16 letters of your video card. Choose one under Settings, Graphics.
 * **Safe mode testing:** a new display mode goes back by itself if you don't confirm it.
 * **Two versions:** `PICVIEW.EXE` is 16-bit, `PICVW32.EXE` is 32-bit.
 
@@ -56,7 +57,7 @@ C:\> PICVW32 PHOTO.JPG
 | D | Change the dithering |
 | W, A | Next width, next aspect ratio |
 | I | Picture information |
-| F4 | Settings |
+| F4 | Settings (K on the Graphics tab changes the skin) |
 | Esc | Back, or quit |
 
 ### Hundreds of colors in a 16-color mode
@@ -64,6 +65,20 @@ C:\> PICVW32 PHOTO.JPG
 Press F4, choose **16** under Colors (or pick a text mode in the Text tab), then tick **Use color palette change on every scanline** or press P. Choose Test to try it, or Save to keep it. The option is only shown for 16-color modes.
 
 ![Display settings](Screenshots/display-settings.png)
+
+## Skin 2
+
+Highlighted buttons and menu rows use the main color of the picture.
+
+![Skin 2 in 640x480 with 16 colors](Screenshots/skin-2-menu.png)
+
+The settings in Skin 2:
+
+![Settings in Skin 2](Screenshots/skin-2-settings.png)
+
+320x200 with 256 colors:
+
+![Skin 2 in 320x200](Screenshots/skin-2-320x200.png)
 
 ## More screenshots
 
@@ -77,13 +92,14 @@ Press F4, choose **16** under Colors (or pick a text mode in the Text tab), then
 
 ## Known issues
 
+* In modes less than 640 pixels wide, the settings pages always use Skin 1, because Skin 2's pages need 80 columns.
 * The palette option has been tested only in DOSBox-X so far, not on a real video card. It makes redrawing slower, and smooth areas such as skies can show faint horizontal streaks.
 * **Back up your disk before using `PICVW32.EXE` together with DOSLFN.** On my 486, the root directory of the disk was damaged after an older 32-bit version saved its settings while DOSLFN was loaded. Saving has been rewritten since then, but I have not confirmed the fix on that PC, and the exact cause is not known.
 
 ## Tested on
 
 * DOSBox-X (this version)
-* Real hardware: Intel 486 with a Trident 8900 ISA video card (an earlier version, without the palette option)
+* Real hardware: Intel 486 with a Trident 8900 ISA video card (an earlier version, without the palette option and Skin 2)
 
 A VGA compatible video card is required. Modes above standard VGA need a card with VESA BIOS support.
 

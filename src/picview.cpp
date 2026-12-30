@@ -204,9 +204,13 @@ int mouse_x = 0, mouse_y = 0;
 int SCREEN_WIDTH = 320;
 int SCREEN_HEIGHT = 200;
 
-#define LIGHT_GREY 15
+#define LIGHT_GREY 7
 #define DARK_GREY 8
 #define BLACK 0
+#define ACCENT 1     // button highlight: the picture's dominant colour
+#define WHITE 15     // text on the highlight, and the mouse arrow
+#define TEXT_WHITE 15
+#define TEXT_HIGHLIGHT 0x1F // bright white on ACCENT
 #define KEY_UP 72
 #define KEY_DOWN 80
 #define KEY_LEFT 75
@@ -222,6 +226,9 @@ static const int ui_font_max_width = 11;
 static const int ui_menu_divider = 30;
 static const int ui_title_divider = 60;
 static const int ui_header_text_y = 1;
+
+static int ui_skin = 0; // graphics modes: 0 = the small letters, 1 = the text-mode look in 8x16 letters
+static int skin_on();
 
 struct UiGlyph {
     unsigned char width;
@@ -2370,13 +2377,16 @@ static int image_palette_colors = 256;
 static int image_palette_text = 0;
 
 static int is_ui_palette_entry(int index) {
-    // The text interface uses only black (0) and light grey (7).
-    if (image_palette_text) return index == 0 || index == 7;
-    return index == BLACK || index == DARK_GREY || index == LIGHT_GREY;
+    // The text interface uses black (0) and light grey (7), plus the highlight.
+    if (index == ACCENT) return 1;
+    if (image_palette_text) return index == 0 || index == 7 || index == TEXT_WHITE;
+    return index == BLACK || index == DARK_GREY || index == LIGHT_GREY || index == WHITE;
 }
 
-// Text-mode UI entries that the picture may use too.
-static const unsigned char text_shared_entries[] = {0, 7};
+// UI entries that the picture may use too.
+static const unsigned char text_shared_entries[] = {0, 7, ACCENT, TEXT_WHITE};
+static const unsigned char graphics_shared_entries[] = {ACCENT, WHITE};
+static RGBColor accent_color = {90, 90, 90};
 
 // Sorting helpers for Median Cut
 int cmpR(const void* a, const void* b) { return ((RGBColor*)a)->r - ((RGBColor*)b)->r; }
@@ -2640,6 +2650,54 @@ static int scanline_frame() {
     }
     return 1;
 }
+// Find the picture's dominant colour: the strongest of 24 hues, with vivid colours
+// counting more, made dark enough for bright white text. Grey pictures get grey.
+static void choose_accent_color() {
+    static long weight[24], sums[24][3];
+    memset(weight, 0, sizeof(weight));
+    memset(sums, 0, sizeof(sums));
+    int i, c;
+    for (i = 0; i < image_palette_samples; ++i) {
+        int r = sample_buffer[i].r, g = sample_buffer[i].g, b = sample_buffer[i].b;
+        int high = r > g ? r : g, low = r < g ? r : g;
+        if (b > high) high = b;
+        if (b < low) low = b;
+        int range = high - low;
+        if (range < 24) continue;
+        int hue;
+        if (high == r) hue = (g - b) * 4 / range;
+        else if (high == g) hue = 8 + (b - r) * 4 / range;
+        else hue = 16 + (r - g) * 4 / range;
+        hue = (hue + 24) % 24;
+        if (range > 64) range = 64; // a small bright spot must not win
+        weight[hue] += range;
+        sums[hue][0] += (long)r * range;
+        sums[hue][1] += (long)g * range;
+        sums[hue][2] += (long)b * range;
+    }
+    int best = 0;
+    long best_score = -1;
+    for (i = 0; i < 24; ++i) {
+        long score = weight[(i + 23) % 24] + 2 * weight[i] + weight[(i + 1) % 24];
+        if (score > best_score) { best_score = score; best = i; }
+    }
+    int before = (best + 23) % 24, after = (best + 1) % 24;
+    long total = weight[before] + weight[best] + weight[after];
+    accent_color.r = accent_color.g = accent_color.b = 90;
+    if (total < image_palette_samples) return;
+    long color[3], strongest = 1;
+    for (c = 0; c < 3; ++c) {
+        color[c] = (sums[before][c] + sums[best][c] + sums[after][c]) / total;
+        if (color[c] > strongest) strongest = color[c];
+    }
+    long light = (color[0] * 30 + color[1] * 59 + color[2] * 11) / 100;
+    long wanted = light > 95 ? 95 : (light < 60 ? 60 : light);
+    if (light < 1) light = 1;
+    if (strongest * wanted / light > 255) { wanted = 255; light = strongest; }
+    accent_color.r = (unsigned char)(color[0] * wanted / light);
+    accent_color.g = (unsigned char)(color[1] * wanted / light);
+    accent_color.b = (unsigned char)(color[2] * wanted / light);
+}
 #ifdef __TURBOC__
 #pragma codeseg PICVIEW_TEXT
 #endif
@@ -2650,7 +2708,12 @@ static void set_palette_color(int index, unsigned char red, unsigned char green,
     color.g = green;
     color.b = blue;
 }
+static void set_highlight_palette(int white) {
+    set_palette_color(ACCENT, accent_color.r, accent_color.g, accent_color.b);
+    set_palette_color(white, 255, 255, 255);
+}
 static void init_graphics_ui_palette() {
+    set_highlight_palette(WHITE);
     set_palette_color(BLACK, 0, 0, 0);
     set_palette_color(DARK_GREY, 70, 70, 70);
     set_palette_color(LIGHT_GREY, 170, 170, 170);
@@ -2660,6 +2723,7 @@ void build_icm_and_apply_hardware(int num_colors) {
     if (image_palette_text) {
         set_palette_color(0, 0, 0, 0);
         set_palette_color(7, 170, 170, 170);
+        set_highlight_palette(TEXT_WHITE);
     } else {
         init_graphics_ui_palette();
     }
@@ -2684,6 +2748,7 @@ static int stretch_16_ready;
 static void refresh_image_palette() {
     if (!image_palette_samples) return;
 
+    choose_accent_color();
     image_palette_colors = palette_color_count(*display_mode);
     image_palette_text = display_mode->layout == VGA_TEXT;
     memset(stretch_blend_keys, 0, sizeof(stretch_blend_keys));
@@ -2700,11 +2765,10 @@ static void refresh_image_palette() {
     }
     if (image_palette_colors == 16) build_small_image_palette(slots);
     else median_cut(0, image_palette_samples, slots);
-    if (image_palette_text) {
-        // Match pictures against black, the greys and white as well as the adaptive colors.
-        for (int i = 0; i < (int)sizeof(text_shared_entries); ++i)
-            picture_palette_entries[palette_size++] = text_shared_entries[i];
-    }
+    // Match pictures against the shared UI colors as well as the adaptive colors.
+    const unsigned char *shared = image_palette_text ? text_shared_entries : graphics_shared_entries;
+    int shared_count = image_palette_text ? sizeof(text_shared_entries) : sizeof(graphics_shared_entries);
+    for (int i = 0; i < shared_count; ++i) picture_palette_entries[palette_size++] = shared[i];
     build_icm_and_apply_hardware(image_palette_colors);
 }
 
@@ -2882,12 +2946,13 @@ static unsigned char blend_stretch_colors(unsigned char a, unsigned char b) {
     int r = (first.r + second.r + 1) >> 4;
     int g = (first.g + second.g + 1) >> 4;
     int blue = (first.b + second.b + 1) >> 4;
-    if (is_ui_palette_entry(a) && is_ui_palette_entry(b)) {
+    if (is_ui_palette_entry(a) && is_ui_palette_entry(b) &&
+        a != ACCENT && b != ACCENT && a != WHITE && b != WHITE) {
         // UI-only pairs retain their antialiasing shades when scanlines are stretched.
         int best_distance = 2884;
         unsigned char best = 0;
         for (int i = 0; i < 16; ++i) {
-            if (!is_ui_palette_entry(i)) continue;
+            if (!is_ui_palette_entry(i) || i == ACCENT || i == WHITE) continue;
             int dr = r - (current_palette[i].r >> 3);
             int dg = g - (current_palette[i].g >> 3);
             int db = blue - (current_palette[i].b >> 3);
@@ -3913,6 +3978,7 @@ static unsigned short far text_cells[132 * 50];
 static unsigned short text_cells[132 * 50];
 #endif
 static int text_cursor_cell = -1;
+static unsigned short text_cursor_saved; // what the arrow covers
 
 static void install_text_arrow() {
     unsigned short height = 0;
@@ -4219,7 +4285,7 @@ static unsigned ui_glyph_index(unsigned char c) {
 }
 
 static int ui_scale() {
-    return SCREEN_WIDTH >= 640 ? 2 : 1;
+    return SCREEN_WIDTH >= 640 && !skin_on() ? 2 : 1; // skin 2 counts in pixels
 }
 
 static int ui_width() {
@@ -4271,7 +4337,7 @@ void draw_ui_text(int x, int y, const char *str, int right_edge = 0, int dim = 0
     y *= scale;
     static const unsigned char normal_colors[] = {BLACK, DARK_GREY, DARK_GREY, LIGHT_GREY};
     static const unsigned char dim_colors[] = {BLACK, BLACK, DARK_GREY, DARK_GREY};
-    static const unsigned char hover_colors[] = {BLACK, DARK_GREY, LIGHT_GREY, LIGHT_GREY};
+    static const unsigned char hover_colors[] = {ACCENT, ACCENT, LIGHT_GREY, WHITE};
     const unsigned char *colors = hover ? hover_colors : (dim ? dim_colors : normal_colors);
 
     while (*str) {
@@ -4296,7 +4362,7 @@ enum UiAction {
     UI_SETTINGS_KEEP, UI_SETTINGS_REVERT, UI_SETTINGS_TAB, UI_SETTINGS_DISPLAY, UI_SETTINGS_GRAPHICS,
     UI_SETTINGS_TEXT, UI_SETTINGS_SLIDESHOW, UI_HOVER_OFF, UI_HOVER_ON,
     UI_SLIDE_SHORTER, UI_SLIDE_LONGER, UI_FULLSCREEN, UI_SLIDESHOW, UI_PAUSE_SLIDESHOW, UI_IMAGE_INFO,
-    UI_ROTATE_LEFT, UI_ROTATE_RIGHT, UI_SCANLINE_PALETTE
+    UI_ROTATE_LEFT, UI_ROTATE_RIGHT, UI_SCANLINE_PALETTE, UI_SKIN_1, UI_SKIN_2
 };
 
 enum UiMenu { UI_MENU_NONE, UI_MENU_FILE, UI_MENU_VIEW };
@@ -4335,7 +4401,6 @@ static const int text_footer_widths[] = {6, 3, 4, 3, 4, 4, 6};
 static const int ui_header_bottom = 11;
 static const int ui_footer_height = 15;
 static const int footer_button_height = ui_footer_height - 2;
-static const int menu_width = 128;
 static const int menu_row_height = ui_font_height + 4;
 
 static int footer_button_x(int index, const int *widths, int available, int gap) {
@@ -4363,18 +4428,70 @@ static const UiItem *menu_items(UiMenu menu, int *count) {
     return view_items;
 }
 
+static const char *widest_menu_label(const UiItem &item) {
+    return item.action == UI_DITHER ? "Dither diffusion" : item.label;
+}
+
+static int skin_menu_width(UiMenu menu);
+static int menu_width(UiMenu menu) {
+    if (skin_on()) return skin_menu_width(menu);
+    int count, widest = 0;
+    const UiItem *items = menu_items(menu, &count);
+    for (int i = 0; i < count; ++i) {
+        int width = ui_text_width(widest_menu_label(items[i]));
+        if (width > widest) widest = width;
+    }
+    return (widest + 13) & ~1; // border and 5 pixels on each side
+}
+
+static int text_menu_width(UiMenu menu) {
+    int count, widest = 0;
+    const UiItem *items = menu_items(menu, &count);
+    for (int i = 0; i < count; ++i) {
+        int width = strlen(widest_menu_label(items[i]));
+        if (width > widest) widest = width;
+    }
+    return widest + 4; // border and a space on each side
+}
+
+// Skin 2: the lines of the frame, in pixels. From 640 pixels on they lie where a
+// text screen has them; smaller screens get narrow bars.
+static int skin_wide() { return SCREEN_WIDTH >= 640; }
+static int skin_line() { return skin_wide() ? 2 : 1; }      // width of an upright line
+static int skin_left() { return skin_wide() ? 3 : 0; }
+static int skin_top() { return skin_wide() ? 7 : 0; }
+static int skin_menu_pad() { return skin_wide() ? 8 : 2; }  // above and below the items
+static int skin_text_pad() { return skin_wide() ? 13 : 8; } // from a line to its text
+static int header_bottom() {
+    if (!skin_on()) return ui_header_bottom;
+    return skin_wide() ? 39 : 21;
+}
+// 16 pixels a row, a little less where a long menu would not fit (320x180).
+static int skin_row_height(UiMenu menu) {
+    int count;
+    menu_items(menu, &count);
+    int fit = (SCREEN_HEIGHT - header_bottom() - 2 * skin_menu_pad() - 2) / count;
+    return fit < 16 ? fit : 16;
+}
+static int footer_top() {
+    if (!skin_on()) return ui_height() - ui_footer_height;
+    return SCREEN_HEIGHT - (skin_wide() ? 40 : 24);
+}
+
 static int menu_x(UiMenu menu) {
+    if (skin_on()) return menu == UI_MENU_FILE ? skin_left() : (skin_wide() ? 59 : 47);
     return menu == UI_MENU_FILE ? 2 : ui_menu_divider;
 }
 
 static int graphics_menu_row_at(UiMenu menu, int x, int y) {
     int left = menu_x(menu);
     int top = ui_header_bottom + 1;
-    if (x <= left || x >= left + menu_width - 1 || y <= top) return -1;
+    if (skin_on()) top = header_bottom() + skin_menu_pad();
+    if (x <= left || x >= left + menu_width(menu) - 1 || y <= top) return -1;
 
     int count;
     menu_items(menu, &count);
-    int row = (y - top - 1) / menu_row_height;
+    int row = (y - top - 1) / (skin_on() ? skin_row_height(menu) : menu_row_height);
     return row < count ? row : -1;
 }
 
@@ -4426,7 +4543,9 @@ static const char *frame_button_label(int button) {
     return button < FRAME_ROTATE_LEFT ? header[button] : footer_items[button - FRAME_ROTATE_LEFT].label;
 }
 
+static MenuBounds skin_button_bounds(int button);
 static MenuBounds graphics_button_bounds(int button) {
+    if (skin_on()) return skin_button_bounds(button);
     MenuBounds bounds = {1, 1, ui_menu_divider - 1, ui_header_bottom - 1};
     if (button == FRAME_VIEW) {
         bounds.x = ui_menu_divider + 1;
@@ -4496,6 +4615,8 @@ static const unsigned long rotate_icon_large[22][2] = {
     {0x0UL, 0x0UL},
 };
 
+static unsigned char icon_color = LIGHT_GREY;
+
 static void draw_rotate_icon(const MenuBounds &box, int clockwise) {
     int scale = ui_scale();
     int size = scale == 2 ? 22 : 12;
@@ -4506,7 +4627,7 @@ static void draw_rotate_icon(const MenuBounds &box, int clockwise) {
         for (int x = 0; x < size; ++x) {
             unsigned long mask = 1UL << (clockwise ? size - 1 - x : x);
             if (rows[y][0] & mask) {
-                put_pixel(left + x, top + y, rows[y][1] & mask ? LIGHT_GREY : DARK_GREY);
+                put_pixel(left + x, top + y, rows[y][1] & mask ? icon_color : (icon_color == WHITE ? LIGHT_GREY : DARK_GREY));
             }
         }
     }
@@ -4518,11 +4639,11 @@ static void draw_navigation_icon(const MenuBounds &box, int button) {
     int left = box.x + (box.width - size) / 2;
     int top = box.y + (box.height - size) / 2;
     if (button == FRAME_SLIDESHOW) left += 2;
-    else fill_ui_rectangle(left + (button == FRAME_NEXT ? size - 1 : 0), top, 1, size, LIGHT_GREY);
+    else fill_ui_rectangle(left + (button == FRAME_NEXT ? size - 1 : 0), top, 1, size, icon_color);
     for (int row = 0; row < size; ++row) {
         int length = radius + 1 - abs(row - radius);
         int x = button == FRAME_PREV ? left + size - length : left;
-        fill_ui_rectangle(x, top + row, length, 1, LIGHT_GREY);
+        fill_ui_rectangle(x, top + row, length, 1, icon_color);
     }
 }
 
@@ -4533,14 +4654,14 @@ static void draw_fullscreen_icon(const MenuBounds &box) {
     int top = box.y + (box.height - size) / 2;
     int right = left + size - 1;
     int bottom = top + size - 1;
-    fill_ui_rectangle(left, top, corner, 1, LIGHT_GREY);
-    fill_ui_rectangle(right - corner + 1, top, corner, 1, LIGHT_GREY);
-    fill_ui_rectangle(left, bottom, corner, 1, LIGHT_GREY);
-    fill_ui_rectangle(right - corner + 1, bottom, corner, 1, LIGHT_GREY);
-    fill_ui_rectangle(left, top + 1, 1, corner - 1, LIGHT_GREY);
-    fill_ui_rectangle(right, top + 1, 1, corner - 1, LIGHT_GREY);
-    fill_ui_rectangle(left, bottom - corner + 1, 1, corner - 1, LIGHT_GREY);
-    fill_ui_rectangle(right, bottom - corner + 1, 1, corner - 1, LIGHT_GREY);
+    fill_ui_rectangle(left, top, corner, 1, icon_color);
+    fill_ui_rectangle(right - corner + 1, top, corner, 1, icon_color);
+    fill_ui_rectangle(left, bottom, corner, 1, icon_color);
+    fill_ui_rectangle(right - corner + 1, bottom, corner, 1, icon_color);
+    fill_ui_rectangle(left, top + 1, 1, corner - 1, icon_color);
+    fill_ui_rectangle(right, top + 1, 1, corner - 1, icon_color);
+    fill_ui_rectangle(left, bottom - corner + 1, 1, corner - 1, icon_color);
+    fill_ui_rectangle(right, bottom - corner + 1, 1, corner - 1, icon_color);
 }
 
 static void draw_fit_icon(const MenuBounds &box) {
@@ -4548,22 +4669,217 @@ static void draw_fit_icon(const MenuBounds &box) {
     int radius = 5 * scale;
     int x = box.x * scale + (box.width * scale - 1) / 2;
     int y = box.y * scale + (box.height * scale - 1) / 2;
-    draw_hline(x - radius, y, 2 * radius + 1, LIGHT_GREY);
-    draw_vline(x, y - radius, 2 * radius + 1, LIGHT_GREY);
+    draw_hline(x - radius, y, 2 * radius + 1, icon_color);
+    draw_vline(x, y - radius, 2 * radius + 1, icon_color);
     for (int step = 1; step < 2 * scale; ++step) {
         int width = 2 * step + 1;
         int distance = radius - step;
-        draw_hline(x - step, y - distance, width, LIGHT_GREY);
-        draw_hline(x - step, y + distance, width, LIGHT_GREY);
-        draw_vline(x - distance, y - step, width, LIGHT_GREY);
-        draw_vline(x + distance, y - step, width, LIGHT_GREY);
+        draw_hline(x - step, y - distance, width, icon_color);
+        draw_hline(x - step, y + distance, width, icon_color);
+        draw_vline(x - distance, y - step, width, icon_color);
+        draw_vline(x + distance, y - step, width, icon_color);
     }
 }
 
+// --- Skin 2: the look of the text-mode programs, drawn with the video card's 8x16 letters ---
+#ifdef __TURBOC__
+#pragma codeseg PVSKIN_TEXT
+#endif
+static unsigned char skin_font[256 * 16];
+static int skin_font_ready = 0;
+static UiMenu skin_open_menu = UI_MENU_NONE; // its title stays lit
+
+static int skin_on() {
+    return ui_skin && display_mode->layout != VGA_TEXT;
+}
+
+static void load_skin_font() {
+    skin_font_ready = 1;
+#ifdef __TURBOC__
+    struct REGPACK r;
+    memset(&r, 0, sizeof(r));
+    r.r_ax = 0x1130;
+    r.r_bx = 0x0600;
+    intr(0x10, &r);
+    unsigned long address = 16UL * r.r_es + r.r_bp;
+#else
+    BiosRegs r;
+    memset(&r, 0, sizeof(r));
+    r.x.ax = 0x1130;
+    r.x.bx = 0x0600;
+    bios_interrupt(0x10, &r);
+    unsigned long address = 16UL * r.x.es + r.x.bp;
+#endif
+    read_real_memory(skin_font, sizeof(skin_font), address);
+}
+
+static void draw_skin_char(int x, int y, unsigned char c, unsigned char color) {
+    if (!skin_font_ready) load_skin_font();
+    for (int row = 0; row < 16; ++row) {
+        int bits = skin_font[c * 16 + row];
+        for (int col = 0; bits; ++col, bits = (bits << 1) & 0xFF) {
+            if (!(bits & 0x80)) continue;
+            int length = 1;
+            while (bits & (0x80 >> length)) ++length;
+            draw_hline(x + col, y + row, length, color);
+            col += length - 1;
+            bits = (bits << (length - 1)) & 0xFF;
+        }
+    }
+}
+
+static void draw_skin_text(int x, int y, const char *text, unsigned char color, int limit = 0) {
+    if (!limit) limit = SCREEN_WIDTH;
+    for (; *text && x + 8 <= limit; ++text, x += 8) draw_skin_char(x, y, (unsigned char)*text, color);
+}
+
+static const int skin_wide_buttons[] = {34, 34, 34, 34, 34, 34, 34};
+static const int skin_small_buttons[] = {24, 24, 24, 24, 24, 24, 24};
+
+static MenuBounds skin_button_bounds(int button) {
+    int wide = skin_wide();
+    MenuBounds box = {skin_left() + skin_line(), skin_top() + 1, 0, header_bottom() - skin_top() - 1};
+    if (button == FRAME_FILE) box.width = menu_x(UI_MENU_VIEW) - box.x;
+    else if (button == FRAME_VIEW) {
+        box.x = menu_x(UI_MENU_VIEW) + skin_line();
+        box.width = (wide ? 115 : 95) - box.x;
+    } else if (button == FRAME_CLOSE) {
+        box.x = SCREEN_WIDTH - (wide ? 35 : 23);
+        box.width = wide ? 30 : 22;
+    } else {
+        box.width = wide ? 34 : 24;
+        box.x = footer_button_x(button - FRAME_ROTATE_LEFT, wide ? skin_wide_buttons : skin_small_buttons,
+                                SCREEN_WIDTH, wide ? 10 : 3);
+        box.y = footer_top() + (wide ? 4 : 3);
+        box.height = wide ? 24 : 18;
+    }
+    return box;
+}
+
+static void draw_skin_button(int button) {
+    MenuBounds box = skin_button_bounds(button);
+    int lit = button == hovered_frame_button ||
+              (button == FRAME_FILE && skin_open_menu == UI_MENU_FILE) ||
+              (button == FRAME_VIEW && skin_open_menu == UI_MENU_VIEW);
+    const char *label = frame_button_label(button);
+    int text_width = 8 * (int)strlen(label);
+    int text_x = box.x + (box.width - text_width) / 2;
+    int text_y = box.y + (box.height - 16) / 2;
+    fill_rectangle(box.x, box.y, box.width, box.height, BLACK);
+    if (button >= FRAME_ROTATE_LEFT) {
+        if (lit) fill_rectangle(box.x, text_y, box.width, 16, ACCENT);
+        if (button == FRAME_ROTATE_LEFT || button == FRAME_ROTATE_RIGHT) {
+            icon_color = lit ? WHITE : LIGHT_GREY;
+            draw_rotate_icon(box, button == FRAME_ROTATE_RIGHT);
+            return;
+        }
+    } else if (lit) {
+        int margin = skin_wide() ? 8 : 4;
+        fill_rectangle(text_x - margin, text_y, text_width + 2 * margin, 16, ACCENT);
+    }
+    draw_skin_text(text_x, text_y, label, lit ? WHITE : LIGHT_GREY);
+}
+
+static void relight_skin_menus(UiMenu open) {
+    skin_open_menu = open;
+    draw_skin_button(FRAME_FILE);
+    draw_skin_button(FRAME_VIEW);
+}
+
+// The shortcut key at the end of a menu label, or NULL.
+static const char *skin_menu_key(const char *label) {
+    const char *gap = strstr(label, "  ");
+    if (gap) return gap + 2;
+    gap = strstr(label, "... ");
+    return gap ? gap + 4 : NULL;
+}
+
+static int skin_label_length(const char *label) {
+    const char *key = skin_menu_key(label);
+    int length = key ? (int)(key - label) : (int)strlen(label);
+    while (length && label[length - 1] == ' ') --length;
+    return length;
+}
+
+static int skin_menu_width(UiMenu menu) {
+    int count, plain = 0, keyed = 0, keys = 0;
+    const UiItem *items = menu_items(menu, &count);
+    for (int i = 0; i < count; ++i) {
+        const char *label = widest_menu_label(items[i]);
+        const char *key = skin_menu_key(label);
+        int length = skin_label_length(label);
+        if (length > plain) plain = length;
+        if (key && length > keyed) keyed = length;
+        if (key && (int)strlen(key) > keys) keys = (int)strlen(key);
+    }
+    if (keyed + 2 + keys > plain) plain = keyed + 2 + keys;
+    return 8 * plain + 2 * skin_text_pad();
+}
+
+static void draw_skin_menu_item(const MenuBounds &box, const char *label, int lit) {
+    int margin = skin_wide() ? 2 : 1;
+    unsigned char color = lit ? WHITE : LIGHT_GREY;
+    fill_rectangle(box.x, box.y, box.width, box.height, BLACK);
+    if (lit) fill_rectangle(box.x + margin, box.y, box.width - 2 * margin, box.height, ACCENT);
+    int pad = skin_text_pad() - skin_line();
+    int length = skin_label_length(label);
+    draw_skin_text(box.x + pad, box.y, label, color, box.x + pad + 8 * length);
+    const char *key = skin_menu_key(label);
+    if (key) draw_skin_text(box.x + box.width - pad - 8 * (int)strlen(key), box.y, key, color);
+}
+
+static const char *display_aspect(const DisplayMode &mode);
+
+static void draw_skin_frame(float zoom) {
+    int wide = skin_wide(), line = skin_line();
+    int left = skin_left(), top = skin_top(), header = header_bottom(), footer = footer_top();
+    int bottom = SCREEN_HEIGHT - 1 - top, right = SCREEN_WIDTH - left - (wide ? 2 : 1) - line + 1;
+    if (wide) right = SCREEN_WIDTH - 5;
+    int width = right + line - left;
+    int title = wide ? 115 : 95, close = SCREEN_WIDTH - (wide ? 37 : 24);
+
+    fill_rectangle(title + line, top + 1, close - title - line, header - top - 1, BLACK);
+    fill_rectangle(left, top, width, 1, LIGHT_GREY);
+    fill_rectangle(left, header, width, 1, LIGHT_GREY);
+    fill_rectangle(left, footer, width, 1, LIGHT_GREY);
+    fill_rectangle(left, bottom, width, 1, LIGHT_GREY);
+    fill_rectangle(left, top, line, bottom - top + 1, LIGHT_GREY);
+    fill_rectangle(right, top, line, bottom - top + 1, LIGHT_GREY);
+    fill_rectangle(menu_x(UI_MENU_VIEW), top, line, header - top, LIGHT_GREY);
+    fill_rectangle(title, top, line, header - top, LIGHT_GREY);
+    fill_rectangle(close, top, line, header - top, LIGHT_GREY);
+    for (int button = FRAME_FILE; button < FRAME_BUTTON_COUNT; ++button) draw_skin_button(button);
+
+    char suffix[20];
+    suffix[0] = '\0';
+    if (zoom > 0) sprintf(suffix, " - %ld%%", (long)(zoom * 100 + 0.5f));
+    int text_y = top + (header - top - 15) / 2;
+    int title_x = title + skin_text_pad();
+    int suffix_x = title_x + 8 * (int)strlen(window_title);
+    int last_x = close - 4 - 8 * (int)strlen(suffix);
+    if (suffix_x > last_x) suffix_x = title_x + (last_x - title_x) / 8 * 8;
+    draw_skin_text(title_x, text_y, window_title, LIGHT_GREY, suffix_x);
+    draw_skin_text(suffix_x, text_y, suffix, LIGHT_GREY, close);
+
+    if (zoom > 0) {
+        MenuBounds first = skin_button_bounds(FRAME_ROTATE_LEFT);
+        int y = first.y + (first.height - 16) / 2, x = wide ? 16 : 6;
+        sprintf(suffix, "%dx%d", SCREEN_WIDTH, SCREEN_HEIGHT);
+        draw_skin_text(x, y, suffix, LIGHT_GREY, first.x - 2);
+        const char *aspect = display_aspect(*display_mode);
+        draw_skin_text(SCREEN_WIDTH - x - 8 * (int)strlen(aspect), y, aspect, LIGHT_GREY);
+    }
+}
+#ifdef __TURBOC__
+#pragma codeseg PICVIEW_TEXT
+#endif
+
 static void draw_graphics_button(int button) {
+    if (skin_on()) { draw_skin_button(button); return; }
     MenuBounds box = graphics_button_bounds(button);
     int hover = button == hovered_frame_button;
-    fill_ui_rectangle(box.x, box.y, box.width, box.height, hover ? DARK_GREY : BLACK);
+    fill_ui_rectangle(box.x, box.y, box.width, box.height, hover ? ACCENT : BLACK);
+    icon_color = hover ? WHITE : LIGHT_GREY;
     if (button == FRAME_ROTATE_LEFT || button == FRAME_ROTATE_RIGHT) {
         draw_rotate_icon(box, button == FRAME_ROTATE_RIGHT);
         return;
@@ -4590,10 +4906,18 @@ static MenuBounds menu_bounds(UiMenu menu) {
     int count;
     menu_items(menu, &count);
     MenuBounds bounds;
+    if (skin_on()) {
+        // Even edges, because two pixels share a byte in the 16-colour buffer.
+        bounds.x = menu_x(menu) & ~1;
+        bounds.y = header_bottom() + 1;
+        bounds.width = (menu_x(menu) + menu_width(menu) + 1 - bounds.x) & ~1;
+        bounds.height = count * skin_row_height(menu) + 2 * skin_menu_pad() + 1;
+        return bounds;
+    }
     int scale = ui_scale();
     bounds.x = menu_x(menu) * scale;
     bounds.y = (ui_header_bottom + 1) * scale;
-    bounds.width = menu_width * scale;
+    bounds.width = menu_width(menu) * scale;
     bounds.height = (count * menu_row_height + 2) * scale;
     return bounds;
 }
@@ -4647,7 +4971,13 @@ static const char *menu_item_label(const UiItem &item, int dither_mode) {
 
 static MenuBounds graphics_menu_item_bounds(UiMenu menu, int row) {
     MenuBounds box = {menu_x(menu) + 1, ui_header_bottom + 2 + row * menu_row_height,
-                      menu_width - 2, menu_row_height};
+                      menu_width(menu) - 2, menu_row_height};
+    if (skin_on()) {
+        box.x = menu_x(menu) + skin_line();
+        box.y = header_bottom() + 1 + skin_menu_pad() + row * skin_row_height(menu);
+        box.width = menu_width(menu) - 2 * skin_line();
+        box.height = skin_row_height(menu);
+    }
     return box;
 }
 
@@ -4655,7 +4985,8 @@ static void draw_graphics_menu_item(UiMenu menu, int row, const UiItem &item, in
                                     int clear_background = 1) {
     MenuBounds box = graphics_menu_item_bounds(menu, row);
     int hover = row == hovered_menu_row;
-    int background = hover ? DARK_GREY : BLACK;
+    if (skin_on()) { draw_skin_menu_item(box, menu_item_label(item, dither_mode), hover); return; }
+    int background = hover ? ACCENT : BLACK;
     if (hover || clear_background) fill_ui_rectangle(box.x, box.y, box.width, box.height, background);
     draw_ui_text(box.x + 5, box.y + 2, menu_item_label(item, dither_mode),
                  box.x + box.width - 3, 0, hover);
@@ -4667,8 +4998,20 @@ static void draw_ui_menu(UiMenu menu, int dither_mode) {
     int x = menu_x(menu);
     int y = ui_header_bottom + 1;
     int height = count * menu_row_height + 2;
-    fill_ui_rectangle(x, y, menu_width, height, BLACK);
-    draw_ui_rectangle(x, y, menu_width, height, LIGHT_GREY);
+    int width = menu_width(menu);
+    if (skin_on()) {
+        // The title bar's line is the menu's top border.
+        y = header_bottom() + 1;
+        height = count * skin_row_height(menu) + 2 * skin_menu_pad() + 1;
+        fill_rectangle(x, y, width, height, BLACK);
+        fill_rectangle(x, y, skin_line(), height, LIGHT_GREY);
+        fill_rectangle(x + width - skin_line(), y, skin_line(), height, LIGHT_GREY);
+        fill_rectangle(x, y + height - 1, width, 1, LIGHT_GREY);
+        for (int item = 0; item < count; ++item) draw_graphics_menu_item(menu, item, items[item], dither_mode, 0);
+        return;
+    }
+    fill_ui_rectangle(x, y, width, height, BLACK);
+    draw_ui_rectangle(x, y, width, height, LIGHT_GREY);
     for (int i = 0; i < count; ++i) {
         draw_graphics_menu_item(menu, i, items[i], dither_mode, 0);
     }
@@ -4703,6 +5046,7 @@ static const int settings_row_height = 11;
 static const int settings_cell_height = 11;
 static const int settings_picker_x = 64;
 static const int settings_picker_height = 13;
+static const int settings_skin_y = 120;
 static const char *settings_aspects[] = {"4:3 / 5:4", "16:10", "16:9"};
 static const int settings_aspect_widths[] = {58, 40, 36};
 static const int settings_depths[] = {4, 8, 15, 16, 24};
@@ -4872,7 +5216,7 @@ static const char *settings_dither_labels[] = {"Dither: Off", "Dither: Ordered",
 
 static int graphics_settings_hover(int x, int y, int width, int height, int enabled = 1) {
     int hover = settings_control_hover(x, y, width, height, enabled);
-    if (hover) fill_ui_rectangle(x, y, width, height, DARK_GREY);
+    if (hover) fill_ui_rectangle(x, y, width, height, ACCENT);
     return hover;
 }
 
@@ -4886,6 +5230,7 @@ static void draw_settings_button(int x, int y, const char *label, int enabled = 
 // One choice in the Aspect or Colors row: the chosen one gets a light frame.
 static void draw_settings_picker(int x, int y, int width, const char *label, int chosen, int enabled) {
     int hover = graphics_settings_hover(x, y, width, settings_picker_height, enabled);
+    if (chosen) fill_ui_rectangle(x, y, width, settings_picker_height, ACCENT);
     draw_ui_rectangle(x, y, width, settings_picker_height, chosen ? LIGHT_GREY : DARK_GREY);
     draw_ui_text(x + (width - ui_text_width(label)) / 2, y + 2, label, 0, !enabled, hover || chosen);
 }
@@ -4947,7 +5292,7 @@ static void draw_display_settings(int selected, int depth, int dither_mode, cons
         int next = graphics_settings_edges[tab + 1];
         if (tab == settings_tab) {
             fill_ui_rectangle(x + 1, 30, next - x - 1, 1, BLACK);
-            fill_ui_rectangle(x + 4, 17, next - x - 8, 11, DARK_GREY);
+            fill_ui_rectangle(x + 4, 17, next - x - 8, 11, ACCENT);
         }
         int hover = graphics_settings_hover(x + 1, 15, next - x - 1, 15);
         fill_ui_rectangle(next, 15, 1, 15, LIGHT_GREY);
@@ -4969,6 +5314,11 @@ static void draw_display_settings(int selected, int depth, int dither_mode, cons
         int dither_hover = graphics_settings_hover(16, 96, 124, settings_button_height);
         draw_ui_rectangle(16, 96, 124, settings_button_height, LIGHT_GREY);
         draw_ui_text(22, 99, settings_dither_labels[dither_mode], 0, 0, dither_hover);
+        draw_ui_text(settings_grid_x, settings_skin_y + 2, "Skin");
+        for (int skin = 0; skin < 2; ++skin) {
+            sprintf(text, "Skin %d", skin + 1);
+            draw_settings_picker(settings_picker_x + skin * 50, settings_skin_y, 46, text, ui_skin == skin, 1);
+        }
         if (message) draw_ui_text(settings_grid_x, apply_y + 3, message, button_x - 4);
         draw_settings_button(button_x, apply_y, "Save");
         return;
@@ -5083,6 +5433,10 @@ static UiAction display_settings_click(int x, int y, int *selected, int *depth) 
         if (x >= 22 && x < 90 && y >= 60 && y < 73) return UI_HOVER_OFF;
         if (x >= 22 && x < 90 && y >= 74 && y < 87) return UI_HOVER_ON;
         if (x >= 16 && x < 140 && y >= 96 && y < 96 + settings_button_height) return UI_DITHER;
+        if (y >= settings_skin_y && y < settings_skin_y + settings_picker_height) {
+            if (x >= settings_picker_x && x < settings_picker_x + 46) return UI_SKIN_1;
+            if (x >= settings_picker_x + 50 && x < settings_picker_x + 96) return UI_SKIN_2;
+        }
         return UI_NONE;
     }
     if (settings_tab == SETTINGS_SLIDESHOW) {
@@ -5150,6 +5504,7 @@ static UiAction display_settings_key(int key, int *selected, int *depth) {
             case 256 + KEY_UP: return UI_HOVER_OFF;
             case 256 + KEY_DOWN: return UI_HOVER_ON;
             case 'd': case 'D': return UI_DITHER;
+            case 'k': case 'K': return ui_skin ? UI_SKIN_1 : UI_SKIN_2;
             case 's': case 'S': return UI_SETTINGS_SAVE;
             case 't': case 'T': return UI_SETTINGS_TAB;
             case KEY_ESC: case 256 + KEY_F4: return UI_SETTINGS_BACK;
@@ -5230,6 +5585,11 @@ static UiAction display_confirmation_click(int x, int y) {
 
 static float image_fit_zoom();
 static void draw_ui_frame(UiMenu menu = UI_MENU_NONE, float zoom = 0.0f, int dither_mode = 0) {
+    if (skin_on()) {
+        draw_skin_frame(zoom);
+        if (menu != UI_MENU_NONE) draw_ui_menu(menu, dither_mode);
+        return;
+    }
     int w = ui_width();
     int h = ui_height();
     int footer = h - ui_footer_height;
@@ -5264,9 +5624,32 @@ static void draw_ui_frame(UiMenu menu = UI_MENU_NONE, float zoom = 0.0f, int dit
 }
 
 
+// The text pages (settings, image info) are also drawn in graphics modes by skin 2:
+// 8x16 letters on a grid of at most 128x48, in the middle of the screen.
+static int text_columns() {
+    if (display_mode->layout == VGA_TEXT) return SCREEN_WIDTH;
+    return SCREEN_WIDTH / 8 < 128 ? SCREEN_WIDTH / 8 : 128;
+}
+static int text_row_count() {
+    if (display_mode->layout == VGA_TEXT) return SCREEN_HEIGHT / 2;
+    return SCREEN_HEIGHT / 16 < 48 ? SCREEN_HEIGHT / 16 : 48;
+}
+static int cell_left() { return (SCREEN_WIDTH - 8 * text_columns()) / 2; }
+static int cell_top() { return (SCREEN_HEIGHT - 16 * text_row_count()) / 2; }
+// The settings need 80 columns; below 640 pixels skin 1 draws them.
+static int settings_in_cells() { return display_mode->layout == VGA_TEXT || (skin_on() && skin_wide()); }
+static int cell_mouse_x() {
+    if (display_mode->layout == VGA_TEXT) return mouse_x;
+    return mouse_x < cell_left() ? -1 : (mouse_x - cell_left()) / 8;
+}
+static int cell_mouse_y() {
+    if (display_mode->layout == VGA_TEXT) return mouse_y / 2;
+    return mouse_y < cell_top() ? -1 : (mouse_y - cell_top()) / 16;
+}
+
 static void text_print(int x, int y, const char *label, int attr = 7, int limit = 0) {
-    if (!limit || limit > SCREEN_WIDTH) limit = SCREEN_WIDTH;
-    int offset = y * SCREEN_WIDTH + x;
+    if (!limit || limit > text_columns()) limit = text_columns();
+    int offset = y * text_columns() + x;
     while (*label && x++ < limit) text_cells[offset++] = (attr << 8) | (unsigned char)*label++;
 }
 
@@ -5275,18 +5658,18 @@ static const int text_tabs_row = 3;
 static const int text_mode_row = 8;
 
 static int text_bottom_row() {
-    return SCREEN_HEIGHT / 2 - 1;
+    return text_row_count() - 1;
 }
 
 static void text_fill(int x, int y, int width, unsigned char glyph, int attr = 7) {
-    int offset = y * SCREEN_WIDTH + x;
+    int offset = y * text_columns() + x;
     for (int i = 0; i < width; ++i) text_cells[offset + i] = (attr << 8) | glyph;
 }
 
 static void text_rule(int y, int left, int right) {
-    text_fill(0, y, SCREEN_WIDTH, 196);
+    text_fill(0, y, text_columns(), 196);
     text_fill(0, y, 1, left);
-    text_fill(SCREEN_WIDTH - 1, y, 1, right);
+    text_fill(text_columns() - 1, y, 1, right);
 }
 
 static void text_frame(int footer_rule = 1) {
@@ -5295,12 +5678,12 @@ static void text_frame(int footer_rule = 1) {
     text_rule(bottom, 192, 217);
     for (int row = 1; row < bottom; ++row) {
         text_fill(0, row, 1, 179);
-        text_fill(SCREEN_WIDTH - 1, row, 1, 179);
+        text_fill(text_columns() - 1, row, 1, 179);
     }
     text_rule(2, 195, 180);
     if (footer_rule) text_rule(bottom - 2, 195, 180);
-    text_fill(1, text_title_row, SCREEN_WIDTH - 2, ' ');
-    text_fill(1, bottom - 1, SCREEN_WIDTH - 2, ' ');
+    text_fill(1, text_title_row, text_columns() - 2, ' ');
+    text_fill(1, bottom - 1, text_columns() - 2, ' ');
 }
 
 static int text_hit(int x, int left, const char *label) {
@@ -5308,14 +5691,14 @@ static int text_hit(int x, int left, const char *label) {
 }
 
 static int text_close_x() {
-    return SCREEN_WIDTH - 5;
+    return text_columns() - 5;
 }
 
 static const char text_save_label[] = " Save Settings ";
 static const char text_test_label[] = " Test ";
 
 static int text_save_x() {
-    return SCREEN_WIDTH - sizeof(text_save_label) - 2;
+    return text_columns() - sizeof(text_save_label) - 2;
 }
 
 static int text_test_x() {
@@ -5330,7 +5713,7 @@ static void draw_text_settings_button(int x, const char *label, int enabled) {
     text_fill(x, y - 1, length, 196);
     text_fill(x + length, y - 1, 1, 191);
     text_fill(x - 1, y, 1, 179);
-    text_print(x, y, label, hover ? 0x70 : 7);
+    text_print(x, y, label, hover ? TEXT_HIGHLIGHT : 7);
     (void)enabled;
     text_fill(x + length, y, 1, 179);
     text_fill(x - 1, y + 1, 1, 192);
@@ -5343,7 +5726,7 @@ static int text_settings_button_hit(int x, int y, int left, const char *label) {
     return y >= row - 1 && y <= row + 1 && x >= left - 1 && x <= left + (int)strlen(label);
 }
 
-static const int text_menu_width = 23;
+static const int text_menu_top = 3; // first item, right under the title line
 
 static MenuBounds text_button_bounds(int button) {
     MenuBounds bounds = {1, text_title_row, 6, 1};
@@ -5353,7 +5736,7 @@ static MenuBounds text_button_bounds(int button) {
         bounds.width = 3;
     } else if (button >= FRAME_ROTATE_LEFT) {
         int index = button - FRAME_ROTATE_LEFT;
-        bounds.x = footer_button_x(index, text_footer_widths, SCREEN_WIDTH, 1);
+        bounds.x = footer_button_x(index, text_footer_widths, text_columns(), 1);
         bounds.y = text_bottom_row() - 1;
         bounds.width = text_footer_widths[index];
     }
@@ -5370,49 +5753,51 @@ static int text_button_at(int x, int y) {
 static void draw_text_button(int button, UiMenu menu) {
     MenuBounds box = text_button_bounds(button);
     int color = 7;
-    if (button == hovered_frame_button) color = button == FRAME_CLOSE ? 0x70 : 0x70;
-    if ((button == FRAME_FILE && menu == UI_MENU_FILE) || (button == FRAME_VIEW && menu == UI_MENU_VIEW)) color = 0x70;
+    if (button == hovered_frame_button) color = TEXT_HIGHLIGHT;
+    if ((button == FRAME_FILE && menu == UI_MENU_FILE) || (button == FRAME_VIEW && menu == UI_MENU_VIEW)) color = TEXT_HIGHLIGHT;
     const char *label = frame_button_label(button);
     text_fill(box.x, box.y, box.width, ' ', color);
     text_print(box.x + (box.width - (int)strlen(label)) / 2, box.y, label, color);
 }
 
 static int text_menu_left(UiMenu menu) {
-    return menu == UI_MENU_FILE ? 1 : 8;
+    return menu == UI_MENU_FILE ? 0 : 7;
 }
 
 static int text_menu_row_at(UiMenu menu, int x, int y) {
     int left = text_menu_left(menu);
-    int row = y - 4;
+    int row = y - text_menu_top;
     int count;
     menu_items(menu, &count);
-    return x > left && x < left + text_menu_width - 1 && row >= 0 && row < count ? row : -1;
+    return x > left && x < left + text_menu_width(menu) - 1 && row >= 0 && row < count ? row : -1;
 }
 
 static void draw_text_menu_item(UiMenu menu, int row, const UiItem &item, int dither_mode) {
     int x = text_menu_left(menu);
-    int color = row == hovered_menu_row ? (item.action == UI_EXIT ? 0x70 : 0x70) : 7;
-    text_fill(x + 1, 4 + row, text_menu_width - 2, ' ', color);
-    text_print(x + 2, 4 + row, menu_item_label(item, dither_mode), color, x + text_menu_width - 1);
+    int color = row == hovered_menu_row ? TEXT_HIGHLIGHT : 7;
+    int y = text_menu_top + row, width = text_menu_width(menu);
+    text_fill(x + 1, y, width - 2, ' ', color);
+    text_print(x + 2, y, menu_item_label(item, dither_mode), color, x + width - 1);
 }
 
 static void draw_text_menu(UiMenu menu, int dither_mode) {
     int count;
     const UiItem *items = menu_items(menu, &count);
     int x = text_menu_left(menu);
-    int right = x + text_menu_width - 1;
-    text_fill(x, 3, text_menu_width, 196);
-    text_fill(x, 3, 1, 218);
-    text_fill(right, 3, 1, 191);
+    int width = text_menu_width(menu);
+    int right = x + width - 1;
+    int bottom = text_menu_top + count;
+    // The title line is the menu's top border.
+    if (x) text_fill(x, text_menu_top - 1, 1, 197);
+    text_fill(right, text_menu_top - 1, 1, 194);
     for (int i = 0; i < count; ++i) {
-        int row = 4 + i;
-        text_fill(x, row, 1, 179);
-        text_fill(right, row, 1, 179);
+        text_fill(x, text_menu_top + i, 1, 179);
+        text_fill(right, text_menu_top + i, 1, 179);
         draw_text_menu_item(menu, i, items[i], dither_mode);
     }
-    text_fill(x, 4 + count, text_menu_width, 196);
-    text_fill(x, 4 + count, 1, 192);
-    text_fill(right, 4 + count, 1, 217);
+    text_fill(x, bottom, width, 196);
+    text_fill(x, bottom, 1, x ? 192 : 195);
+    text_fill(right, bottom, 1, 217);
 }
 
 static void draw_text_view(float zoom, int paused, UiMenu menu = UI_MENU_NONE, int dither_mode = 0) {
@@ -5497,7 +5882,7 @@ static int text_dither_row() {
 }
 
 static int text_list_column_width(int columns) {
-    int width = (SCREEN_WIDTH - 4) / columns;
+    int width = (text_columns() - 4) / columns;
     return width > 16 ? 16 : width;
 }
 
@@ -5515,7 +5900,8 @@ static int text_depth_x(int depth_index) {
 static void draw_text_picker(int x, int y, const char *label, int chosen, int enabled) {
     int width = (int)strlen(label);
     int hover = settings_control_hover(x, y, width, 1, enabled);
-    text_print(x, y, label, hover || chosen ? 0x70 : 7);
+    int normal = enabled || display_mode->layout == VGA_TEXT ? 7 : 8;
+    text_print(x, y, label, hover || chosen ? TEXT_HIGHLIGHT : normal);
 }
 
 static const int text_settings_edges[] = {0, 10, 21, 29, 42};
@@ -5531,10 +5917,11 @@ static void draw_text_settings_header(int active_tab) {
     }
     text_print(1, text_title_row, " Settings ");
     int close_hover = active_tab >= 0 && settings_control_hover(close + 1, text_title_row, 3, 1);
-    text_print(close + 1, text_title_row, " X ", close_hover ? 0x70 : 7);
+    text_print(close + 1, text_title_row, " X ", close_hover ? TEXT_HIGHLIGHT : 7);
+    if (display_mode->layout != VGA_TEXT) text_print(13, text_title_row, window_title, 7, close - 1);
     if (active_tab < 0) return;
 
-    int back_edge = SCREEN_WIDTH - 10;
+    int back_edge = text_columns() - 10;
     text_rule(4, 195, 180);
     for (int tab = 0; tab < SETTINGS_TAB_COUNT; ++tab) {
         int left = text_settings_edges[tab];
@@ -5545,7 +5932,7 @@ static void draw_text_settings_header(int active_tab) {
             text_fill(left, 4, 1, 193);
         }
         int hover = settings_control_hover(left + 1, text_tabs_row, right - left - 1, 1);
-        int color = hover || tab == active_tab ? 0x70 : 7;
+        int color = hover || (tab == active_tab && display_mode->layout == VGA_TEXT) ? TEXT_HIGHLIGHT : 7;
         text_fill(left + 1, text_tabs_row, right - left - 1, ' ', color);
         text_print(left + 2, text_tabs_row, settings_tab_labels[tab], color);
         if (tab == active_tab) text_fill(left + 1, 4, right - left - 1, ' ');
@@ -5562,27 +5949,30 @@ static void draw_text_settings_header(int active_tab) {
     text_fill(active_left, 4, 1, active_left ? 217 : 179);
     text_fill(active_right, 4, 1, 192);
     int back_hover = settings_control_hover(back_edge + 1, text_tabs_row, 8, 1);
-    text_fill(back_edge + 1, text_tabs_row, 8, ' ', back_hover ? 0x70 : 7);
-    text_print(back_edge + 1, text_tabs_row, "\x1B Back", back_hover ? 0x70 : 7);
+    text_fill(back_edge + 1, text_tabs_row, 8, ' ', back_hover ? TEXT_HIGHLIGHT : 7);
+    text_print(back_edge + 2, text_tabs_row, "\x1B Back", back_hover ? TEXT_HIGHLIGHT : 7);
 }
 
 static void draw_text_settings(int selected, int depth, int dither_mode, const char *message, int seconds, int saving) {
     int bottom = text_bottom_row();
-    for (int row = 0; row <= bottom; ++row) text_fill(0, row, SCREEN_WIDTH, ' ');
+    for (int row = 0; row <= bottom; ++row) text_fill(0, row, text_columns(), ' ');
     text_frame(0);
     char line[80];
     int text_tab = settings_tab == SETTINGS_TEXT;
     draw_text_settings_header(seconds > 0 ? -1 : settings_tab);
     if (seconds > 0) {
         int center = (bottom - 5) / 2;
-        int left = (SCREEN_WIDTH - 40) / 2;
+        int left = (text_columns() - 40) / 2;
         text_print(left, center, saving ? "Keep and save this mode?" : "Keep this display mode?");
-        sprintf(line, "%dx%d text   Reverting in %d s", SCREEN_WIDTH, SCREEN_HEIGHT / 2, seconds);
+        if (display_mode->layout == VGA_TEXT)
+            sprintf(line, "%dx%d text   Reverting in %d s", SCREEN_WIDTH, SCREEN_HEIGHT / 2, seconds);
+        else sprintf(line, "%dx%d  %s colors   Reverting in %d s", SCREEN_WIDTH, SCREEN_HEIGHT,
+                     display_color_label(*display_mode), seconds);
         text_print(left, center + 2, line);
         int keep_hover = settings_control_hover(left, center + 4, 14, 1);
         int revert_hover = settings_control_hover(left + 22, center + 4, 14, 1);
-        text_print(left, center + 4, "[Keep (Enter)]", keep_hover ? 0x70 : 7);
-        text_print(left + 22, center + 4, "[Revert (Esc)]", revert_hover ? 0x70 : 7);
+        text_print(left, center + 4, "[Keep (Enter)]", keep_hover ? TEXT_HIGHLIGHT : 7);
+        text_print(left + 22, center + 4, "[Revert (Esc)]", revert_hover ? TEXT_HIGHLIGHT : 7);
         return;
     }
 
@@ -5591,12 +5981,19 @@ static void draw_text_settings(int selected, int depth, int dither_mode, const c
         for (int option = 0; option < 2; ++option) {
             int hover = settings_control_hover(4, 7 + option, 9, 1);
             sprintf(line, "(%c) %s", setting_hover_effects == option ? 7 : ' ', option ? "On " : "Off");
-            text_fill(4, 7 + option, 9, ' ', hover ? 0x70 : 7);
-            text_print(4, 7 + option, line, hover ? 0x70 : 7);
+            text_fill(4, 7 + option, 9, ' ', hover ? TEXT_HIGHLIGHT : 7);
+            text_print(4, 7 + option, line, hover ? TEXT_HIGHLIGHT : 7);
         }
         int dither_hover = settings_control_hover(2, 10, 20, 1);
-        text_fill(2, 10, 20, ' ', dither_hover ? 0x70 : 7);
-        text_print(2, 10, settings_dither_labels[dither_mode], dither_hover ? 0x70 : 7);
+        text_fill(2, 10, 20, ' ', dither_hover ? TEXT_HIGHLIGHT : 7);
+        text_print(2, 10, settings_dither_labels[dither_mode], dither_hover ? TEXT_HIGHLIGHT : 7);
+        text_print(2, 12, "Skin in graphics modes");
+        for (int skin = 0; skin < 2; ++skin) {
+            int hover = settings_control_hover(4, 13 + skin, 12, 1);
+            sprintf(line, "(%c) Skin %d", ui_skin == skin ? 7 : ' ', skin + 1);
+            text_fill(4, 13 + skin, 12, ' ', hover ? TEXT_HIGHLIGHT : 7);
+            text_print(4, 13 + skin, line, hover ? TEXT_HIGHLIGHT : 7);
+        }
         if (message) text_print(2, bottom - 4, message);
         draw_text_settings_button(text_save_x(), text_save_label, 1);
         return;
@@ -5607,20 +6004,23 @@ static void draw_text_settings(int selected, int depth, int dither_mode, const c
         int longer = slide_seconds < maximum_slide_seconds;
         int shorter_hover = settings_control_hover(2, 9, 3, 1, shorter);
         int longer_hover = settings_control_hover(17, 9, 3, 1, longer);
-        text_print(2, 9, shorter ? "[-]" : "   ", shorter_hover ? 0x70 : 7);
+        text_print(2, 9, shorter ? "[-]" : "   ", shorter_hover ? TEXT_HIGHLIGHT : 7);
         sprintf(line, "%d sec", slide_seconds);
         text_print(8, 9, line);
-        text_print(17, 9, longer ? "[+]" : "   ", longer_hover ? 0x70 : 7);
+        text_print(17, 9, longer ? "[+]" : "   ", longer_hover ? TEXT_HIGHLIGHT : 7);
         if (message) text_print(2, bottom - 4, message);
         draw_text_settings_button(text_save_x(), text_save_label, 1);
         return;
     }
 
-    sprintf(line, "Current %dx%d text", SCREEN_WIDTH, SCREEN_HEIGHT / 2);
+    int in_text = display_mode->layout == VGA_TEXT;
+    if (in_text) sprintf(line, "Current %dx%d text", SCREEN_WIDTH, SCREEN_HEIGHT / 2);
+    else sprintf(line, "Current %dx%d  %s  %s colors", SCREEN_WIDTH, SCREEN_HEIGHT,
+                 display_aspect(*display_mode), display_color_label(*display_mode));
     text_print(2, 6, line);
     if (detected_vbe_version) {
         sprintf(line, "VBE %u.%x  %.47s", detected_vbe_version >> 8, detected_vbe_version & 255, detected_oem);
-        text_print(26, 6, line, 7, SCREEN_WIDTH - 2);
+        text_print(in_text ? 26 : 40, 6, line, 7, text_columns() - 2);
     }
     int list[settings_list_max];
     int dither_row = text_dither_row();
@@ -5630,11 +6030,11 @@ static void draw_text_settings(int selected, int depth, int dither_mode, const c
         for (int i = 0; i < count; ++i) {
             const DisplayMode &entry = display_modes[list[i]];
             int available = display_mode_available(list[i]);
-            sprintf(line, "%c %dx%d", &entry == display_mode ? '*' : (available ? ' ' : '-'),
+            sprintf(line, "%c %dx%d", &entry == display_mode ? '*' : (available || !in_text ? ' ' : '-'),
                     entry.width, entry.height / 2);
             int y = text_mode_row + i;
             int hover = settings_control_hover(2, y, 15, 1, available);
-            int attr = hover || selected == list[i] ? 0x70 : 7;
+            int attr = hover || selected == list[i] ? TEXT_HIGHLIGHT : (available || in_text ? 7 : 8);
             text_fill(2, y, 15, ' ', attr);
             text_print(3, y, line, attr);
         }
@@ -5644,14 +6044,14 @@ static void draw_text_settings(int selected, int depth, int dither_mode, const c
         text_print(2, text_aspect_row, "Aspect");
         for (int a = 0; a < 3; ++a) {
             int enabled = settings_mode_for_aspect(selected, a, depth) != selected || a == aspect;
-            sprintf(line, "%c%s ", enabled ? ' ' : '-', settings_aspects[a]);
+            sprintf(line, "%c%s ", enabled || !in_text ? ' ' : '-', settings_aspects[a]);
             draw_text_picker(text_aspect_x(a), text_aspect_row, line, a == aspect, enabled);
         }
         text_print(2, text_depth_row, "Colors");
         int shown_depth = display_depth(chosen);
         for (int d = 0; d < settings_depth_count; ++d) {
             int enabled = depth_available(selected, settings_depths[d]);
-            sprintf(line, "%c%-3s ", enabled ? ' ' : '-', settings_depth_labels[d]);
+            sprintf(line, "%c%-3s ", enabled || !in_text ? ' ' : '-', settings_depth_labels[d]);
             draw_text_picker(text_depth_x(d), text_depth_row, line, settings_depths[d] == shown_depth, enabled);
         }
         text_print(2, text_resolution_row - 1, "Resolution");
@@ -5661,12 +6061,12 @@ static void draw_text_settings(int selected, int depth, int dither_mode, const c
         for (int i = 0; i < count && text_resolution_row + i / columns < dither_row - 1; ++i) {
             const DisplayMode &entry = display_modes[list[i]];
             int available = resolution_available(list[i]);
-            sprintf(line, "%c %dx%d", same_picture(entry, *display_mode) ? '*' : (available ? ' ' : '-'),
+            sprintf(line, "%c %dx%d", same_picture(entry, *display_mode) ? '*' : (available || !in_text ? ' ' : '-'),
                     entry.width, entry.image_height);
             int x = 2 + (i % columns) * width;
             int y = text_resolution_row + i / columns;
             int hover = settings_control_hover(x, y, width - 1, 1, available);
-            int attr = hover || same_picture(entry, chosen) ? 0x70 : 7;
+            int attr = hover || same_picture(entry, chosen) ? TEXT_HIGHLIGHT : (available || in_text ? 7 : 8);
             text_fill(x, y, width - 1, ' ', attr);
             text_print(x + 1, y, line, attr);
         }
@@ -5675,18 +6075,18 @@ static void draw_text_settings(int selected, int depth, int dither_mode, const c
     const char *dither[] = {"Off", "Ordered", "Diffusion"};
     int dither_hover = settings_control_hover(2, dither_row, 18, 1);
     sprintf(line, " Dither %s ", dither[dither_mode]);
-    text_fill(2, dither_row, 18, ' ', dither_hover ? 0x70 : 7);
-    text_print(2, dither_row, line, dither_hover ? 0x70 : 7);
+    text_fill(2, dither_row, 18, ' ', dither_hover ? TEXT_HIGHLIGHT : 7);
+    text_print(2, dither_row, line, dither_hover ? TEXT_HIGHLIGHT : 7);
     if (!text_tab) {
         const DisplayMode &chosen = display_modes[selected];
         sprintf(line, "Video output %dx%d, %s colors", chosen.width, chosen.height, display_color_label(chosen));
-        text_print(24, dither_row, line, 7, SCREEN_WIDTH - 2);
+        text_print(24, dither_row, line, 7, text_columns() - 2);
     }
     if (scanline_option_offered(selected)) {
         sprintf(line, "[%c] %s", scanline_palette ? 'x' : ' ', scanline_label);
         int hover = settings_control_hover(2, dither_row + 1, (int)strlen(line) + 2, 1);
-        text_fill(2, dither_row + 1, (int)strlen(line) + 2, ' ', hover ? 0x70 : 7);
-        text_print(3, dither_row + 1, line, hover ? 0x70 : 7);
+        text_fill(2, dither_row + 1, (int)strlen(line) + 2, ' ', hover ? TEXT_HIGHLIGHT : 7);
+        text_print(3, dither_row + 1, line, hover ? TEXT_HIGHLIGHT : 7);
     }
     if (!available) message = "Unavailable on this BIOS.";
     if (message) text_print(2, bottom - 4, message);
@@ -5697,7 +6097,7 @@ static void draw_text_settings(int selected, int depth, int dither_mode, const c
 static UiAction text_settings_click(int x, int y, int *selected, int *depth, int confirming) {
     int bottom = text_bottom_row();
     if (confirming) {
-        int left = (SCREEN_WIDTH - 40) / 2;
+        int left = (text_columns() - 40) / 2;
         if (y == (bottom - 5) / 2 + 4) {
             if (text_hit(x, left, " Keep (Enter) ")) return UI_SETTINGS_KEEP;
             if (text_hit(x, left + 22, " Revert (Esc) ")) return UI_SETTINGS_REVERT;
@@ -5707,7 +6107,7 @@ static UiAction text_settings_click(int x, int y, int *selected, int *depth, int
     int text_tab = settings_tab == SETTINGS_TEXT;
     if (y == text_title_row && text_hit(x, text_close_x() + 1, " X ")) return UI_SETTINGS_BACK;
     if (y == text_tabs_row) {
-        if (x > SCREEN_WIDTH - 10 && x < SCREEN_WIDTH - 1) return UI_SETTINGS_BACK;
+        if (x > text_columns() - 10 && x < text_columns() - 1) return UI_SETTINGS_BACK;
         for (int tab = 0; tab < SETTINGS_TAB_COUNT; ++tab) {
             if (x > text_settings_edges[tab] && x < text_settings_edges[tab + 1]) {
                 return settings_tab_actions[tab];
@@ -5719,6 +6119,8 @@ static UiAction text_settings_click(int x, int y, int *selected, int *depth, int
         if (x >= 4 && x < 13 && y == 7) return UI_HOVER_OFF;
         if (x >= 4 && x < 13 && y == 8) return UI_HOVER_ON;
         if (x >= 2 && x < 22 && y == 10) return UI_DITHER;
+        if (x >= 4 && x < 16 && y == 13) return UI_SKIN_1;
+        if (x >= 4 && x < 16 && y == 14) return UI_SKIN_2;
         return UI_NONE;
     }
     if (settings_tab == SETTINGS_SLIDESHOW) {
@@ -5764,6 +6166,33 @@ static UiAction text_settings_click(int x, int y, int *selected, int *depth, int
     return UI_NONE;
 }
 
+// Draw a part of the text page in a graphics mode. The place must be black already.
+static void draw_cells(int first_column, int first_row, int columns, int rows) {
+    static const unsigned char colors[] = {
+        BLACK, ACCENT, BLACK, BLACK, BLACK, BLACK, BLACK, LIGHT_GREY,
+        DARK_GREY, BLACK, BLACK, BLACK, BLACK, BLACK, BLACK, WHITE
+    };
+    int end = first_column + columns;
+    for (int row = first_row; row < first_row + rows; ++row) {
+        int y = cell_top() + 16 * row;
+        int offset = row * text_columns();
+        for (int column = first_column; column < end; ) {
+            unsigned short cell = text_cells[offset + column];
+            int length = 1;
+            while (column + length < end && text_cells[offset + column + length] == cell) ++length;
+            int x = cell_left() + 8 * column;
+            int background = cell >> 12, color = colors[(cell >> 8) & 15];
+            unsigned char letter = (unsigned char)cell;
+            if (background) fill_rectangle(x, y, 8 * length, 16, colors[background]);
+            if (letter == 196) draw_hline(x, y + 7, 8 * length, color);
+            else if (letter != ' ' && letter) {
+                for (int i = 0; i < length; ++i) draw_skin_char(x + 8 * i, y, letter, color);
+            }
+            column += length;
+        }
+    }
+}
+
 static void present_text_view(int full_redraw, int settings = 0) {
     if (full_redraw) {
         (void)settings; // The text UI only uses black and light grey.
@@ -5776,27 +6205,49 @@ static void present_text_view(int full_redraw, int settings = 0) {
     text_cursor_cell = -1;
     if (pointer_visible && mouse_x >= 0 && mouse_x < SCREEN_WIDTH && mouse_y >= 0 && mouse_y < SCREEN_HEIGHT) {
         text_cursor_cell = (mouse_y / 2) * SCREEN_WIDTH + mouse_x;
+        text_cursor_saved = text_cells[text_cursor_cell];
         unsigned short attr = text_cells[text_cursor_cell] & 0xF000;
-        unsigned short arrow = attr | (attr == 0x7000 ? 0 : 0x0700) | text_cursor_char;
+        unsigned short arrow = attr | (attr == 0x7000 || attr == 0xF000 ? 0 : 0x0F00) | text_cursor_char;
         copy_to_vram(&arrow, 2, 0xB8000UL + 2UL * text_cursor_cell);
     }
 }
 
+// --- Live cursor: the arrow keeps moving while a picture is loaded or drawn ---
+// It is drawn straight on the visible screen, apart from the picture being made.
+enum LiveOwner { LIVE_NONE, LIVE_MAIN, LIVE_OWN }; // who drew the arrow now on screen
+static int live_active = 0, live_owner = LIVE_NONE, live_moved = 0;
+static int live_x = -1, live_y = -1;
+static void live_hide();
+static void live_poll();
+
 static const char loading_text[] = "Loading...";
+static int image_view_left();
+static int image_view_top();
 
 static MenuBounds loading_notice_bounds() {
     MenuBounds bounds = {4, full_screen_view ? 3 : ui_header_bottom + 3,
                          ui_text_width(loading_text) + 8, 13};
+    if (skin_on()) {
+        bounds.x = image_view_left() + 3;
+        bounds.y = image_view_top() + 3;
+        bounds.width = 8 * (sizeof(loading_text) - 1) + 8;
+        bounds.height = 18;
+    }
     return bounds;
 }
 
 static void show_loading_notice(int first_frame = 0) {
     scanline_stop();
+    live_hide();
     if (display_mode->layout == VGA_TEXT) {
         int row = full_screen_view ? 0 : 3;
         text_print(2, row, loading_text);
         if (first_frame) {
             present_text_view(1);
+            if (live_active && text_cursor_cell >= 0) {
+                live_owner = LIVE_MAIN;
+                live_x = mouse_x; live_y = mouse_y;
+            }
         } else {
             int cell = row * SCREEN_WIDTH + 2;
             copy_to_vram(text_cells + cell, 2 * (sizeof(loading_text) - 1), 0xB8000UL + 2UL * cell);
@@ -5809,7 +6260,8 @@ static void show_loading_notice(int first_frame = 0) {
     int driver_cursor = pointer_visible && uses_driver_cursor(display_mode);
     if (driver_cursor) hide_mouse();
     fill_ui_rectangle(x, y, width, height, BLACK);
-    draw_ui_text(x + 4, y + 1, loading_text);
+    if (skin_on()) draw_skin_text(x + 4, y + 1, loading_text, LIGHT_GREY);
+    else draw_ui_text(x + 4, y + 1, loading_text);
     int scale = ui_scale();
     if (is_banked_mode()) {
         filter_banked_stretch(x * scale, y * scale, width * scale, height * scale);
@@ -5859,6 +6311,8 @@ static void begin_dithered_redraw(float zoom, int dither_mode, int paused) {
 }
 
 static void write_banked_image_row(int x, int y, ScreenBuffer source, int width) {
+    // Drawing on the visible page: lift the arrow off the row being replaced.
+    if (live_owner && y >= live_y && y < live_y + 12 && vbe_frame_base == vbe_visible_base) live_hide();
     const MenuBounds &bounds = banked_loading_notice;
     int left = x > bounds.x ? x : bounds.x;
     int right = x + width < bounds.x + bounds.width ? x + width : bounds.x + bounds.width;
@@ -5891,8 +6345,10 @@ static int redraw_notice_pending;
 static unsigned long redraw_started;
 
 static void poll_redraw_notice() {
+    live_poll();
     if (!redraw_notice_pending || elapsed_viewer_ticks(redraw_started) < 3) return;
     redraw_notice_pending = 0;
+    live_hide(); // before the pixels under the notice are saved
 
     if (is_banked_mode()) {
         if (vbe_frame_base != vbe_visible_base) {
@@ -5994,11 +6450,165 @@ void draw_software_mouse(int mx, int my) {
             if (pixel == 1) {
                 put_pixel(mx + col, my + row, BLACK);
             } else if (pixel == 2) {
-                put_pixel(mx + col, my + row, LIGHT_GREY);
+                put_pixel(mx + col, my + row, WHITE);
             }
         }
     }
 }
+
+#ifdef __TURBOC__
+#pragma codeseg PVSET_TEXT
+#endif
+// One pixel of the visible VGA page; row is a physical scanline of the mode.
+static unsigned long visible_address(int x, int row) {
+    if (display_mode->layout == VGA_CHAINED_256) return 0xA0000UL + (unsigned long)row * SCREEN_WIDTH + x;
+    if (display_mode->layout == VGA_PLANAR_16) return 0xA0000UL + (unsigned long)row * (SCREEN_WIDTH / 8) + x / 8;
+    return 0xA0000UL + mode_x_visible_page + (unsigned long)row * (SCREEN_WIDTH / 4) + x / 4;
+}
+
+static unsigned char read_visible_pixel(int x, int row) {
+    unsigned long address = visible_address(x, row);
+    unsigned char value = 0;
+    if (display_mode->layout == VGA_PLANAR_16) {
+        unsigned char color = 0, bits;
+        for (int plane = 0; plane < 4; ++plane) {
+            outportw(0x3CE, 0x04 | (plane << 8));
+            read_real_memory(&bits, 1, address);
+            if (bits & (0x80 >> (x & 7))) color |= 1 << plane;
+        }
+        return color;
+    }
+    if (display_mode->layout != VGA_CHAINED_256) outportw(0x3CE, 0x04 | ((x & 3) << 8));
+    read_real_memory(&value, 1, address);
+    return value;
+}
+
+static void write_visible_pixel(int x, int row, unsigned char color) {
+    unsigned long address = visible_address(x, row);
+    if (display_mode->layout == VGA_PLANAR_16) {
+        unsigned char latch;
+        outportw(0x3CE, 0x0005);                          // write mode 0
+        outportw(0x3CE, 0x0F01);                          // set/reset gives the colour
+        outportw(0x3CE, (unsigned)color << 8);
+        outportw(0x3CE, 0x08 | ((0x80 >> (x & 7)) << 8)); // this pixel only
+        outportw(0x3C4, 0x0F02);
+        read_real_memory(&latch, 1, address);
+        copy_to_vram(&latch, 1, address);
+        outportw(0x3CE, 0x0001);
+        outportw(0x3CE, 0xFF08);
+        return;
+    }
+    if (display_mode->layout != VGA_CHAINED_256) outportw(0x3C4, 0x02 | ((1 << (x & 3)) << 8));
+    copy_to_vram(&color, 1, address);
+}
+
+static int first_visible_row(int y) {
+    return (int)(((long)y * display_mode->height + SCREEN_HEIGHT - 1) / SCREEN_HEIGHT);
+}
+
+static unsigned char live_saved[32][8];
+
+// Paint or remove the arrow at (live_x, live_y) on the visible VGA page.
+static void blit_live_cursor(int show) {
+    int line = 0;
+    for (int row = 0; row < 12 && live_y + row < SCREEN_HEIGHT; ++row) {
+        int y = live_y + row;
+        for (int output = first_visible_row(y); output < first_visible_row(y + 1) && line < 32; ++output, ++line) {
+            for (int col = 0; col < 8 && live_x + col < SCREEN_WIDTH; ++col) {
+                unsigned char shape = mouse_sprite[row][col];
+                if (!shape) continue;
+                int x = live_x + col;
+                unsigned char color;
+                if (show) {
+                    live_saved[line][col] = read_visible_pixel(x, output);
+                    color = shape == 1 ? BLACK : WHITE;
+                } else if (live_owner == LIVE_OWN) {
+                    color = live_saved[line][col];
+                } else if (background_buffer) {
+                    color = background_buffer[(unsigned long)y * SCREEN_WIDTH + x];
+                } else {
+                    color = packed_cursor_background[row][col];
+                }
+                write_visible_pixel(x, output, color);
+            }
+        }
+    }
+}
+
+static void live_hide() {
+    if (!live_active || !live_owner) return;
+    if (display_mode->layout == VGA_TEXT) {
+        if (text_cursor_cell >= 0) copy_to_vram(&text_cursor_saved, 2, 0xB8000UL + 2UL * text_cursor_cell);
+        text_cursor_cell = -1;
+    } else if (is_banked_mode()) {
+        unsigned long rendering_base = vbe_frame_base;
+        vbe_frame_base = vbe_visible_base;
+        transfer_banked_cursor(live_x, live_y, 0);
+        vbe_frame_base = rendering_base;
+    } else {
+        blit_live_cursor(0);
+    }
+    live_owner = LIVE_NONE;
+}
+
+static void live_show() {
+    if (display_mode->layout == VGA_TEXT) {
+        text_cursor_cell = (live_y / 2) * SCREEN_WIDTH + live_x;
+        unsigned long address = 0xB8000UL + 2UL * text_cursor_cell;
+        read_real_memory(&text_cursor_saved, 2, address);
+        unsigned short attr = text_cursor_saved & 0xF000;
+        unsigned short arrow = attr | (attr == 0x7000 || attr == 0xF000 ? 0 : 0x0F00) | text_cursor_char;
+        copy_to_vram(&arrow, 2, address);
+    } else if (is_banked_mode()) {
+        unsigned long rendering_base = vbe_frame_base;
+        vbe_frame_base = vbe_visible_base;
+        transfer_banked_cursor(live_x, live_y, 1);
+        draw_software_mouse(live_x, live_y);
+        vbe_frame_base = rendering_base;
+    } else {
+        blit_live_cursor(1);
+    }
+    live_owner = LIVE_OWN;
+}
+
+// Follow the mouse. Called for every row while a picture is loaded or drawn.
+static void live_poll() {
+    if (!live_active || !pointer_visible || !mouse_installed) return;
+    int x, y, click;
+    get_mouse_status(&x, &y, &click);
+    if (x < 0 || y < 0 || x >= SCREEN_WIDTH || y >= SCREEN_HEIGHT) return;
+    if (live_owner && x == live_x && y == live_y) return;
+    live_hide();
+    live_x = x;
+    live_y = y;
+    live_moved = 1;
+    live_show();
+}
+
+// (x, y) is the arrow the main loop left on screen; x < 0 if there is none.
+static void live_begin(int x, int y) {
+    if (live_active || !uses_software_cursor()) return;
+    live_active = 1;
+    live_moved = 0;
+    live_owner = x >= 0 ? LIVE_MAIN : LIVE_NONE;
+    live_x = x;
+    live_y = y;
+}
+
+// The main loop shows the finished frame, with the arrow where the mouse is now.
+static void live_end() {
+    if (!live_active) return;
+    if (is_banked_mode() && vbe_frame_base == vbe_visible_base) live_hide();
+    live_owner = LIVE_NONE; // elsewhere the whole screen is replaced
+    live_active = 0;
+    if (live_moved) {
+        mouse_x = live_x;
+        mouse_y = live_y;
+    }
+}
+#ifdef __TURBOC__
+#pragma codeseg PICVIEW_TEXT
+#endif
 
 static int redraw_menu_overlay(UiMenu previous, UiMenu next, int dither_mode,
                                int previous_mouse_x, int previous_mouse_y) {
@@ -6010,6 +6620,10 @@ static int redraw_menu_overlay(UiMenu previous, UiMenu next, int dither_mode,
         if (menu_underlay) {
             copy_menu_underlay(1);
             release_menu_underlay();
+        }
+        if (skin_on()) {
+            relight_skin_menus(next);
+            filter_banked_stretch(0, 0, skin_wide() ? 116 : 96, header_bottom() + 1);
         }
         if (next != UI_MENU_NONE) {
             if (!save_menu_underlay(next)) return 0;
@@ -6045,6 +6659,13 @@ static int redraw_menu_overlay(UiMenu previous, UiMenu next, int dither_mode,
         dirty.width = right - dirty.x;
         dirty.height = bottom - dirty.y;
         draw_ui_menu(next, dither_mode);
+    }
+    if (skin_on()) {
+        relight_skin_menus(next);
+        dirty.width += dirty.x;
+        dirty.height += dirty.y;
+        dirty.x = dirty.y = 0;
+        if (dirty.width < 120) dirty.width = 120;
     }
 
     if (software_cursor) {
@@ -6244,7 +6865,7 @@ static int read_bmp_row(int y) {
         int columns = rotation_strip_columns;
         if (columns > global_img_height - first) columns = (int)global_img_height - first;
         for (int row = 0; row < global_img_width; ++row) {
-            if (!(row & 31)) poll_redraw_notice();
+            poll_redraw_notice();
             if (!read_source_row(row)) return 0;
             for (int col = 0; col < columns; ++col) {
                 unsigned dest = col * column_bytes + (unsigned)row * bmp.bytes;
@@ -6332,6 +6953,7 @@ static int sample_bmp() {
     image_row_pixels = bmp.row;
     image_pixel_step = bmp.bytes;
     for (unsigned long i = 0; i < pixels; i += step) {
+        if (!(count & 15)) live_poll();
         if (!read_source_row((int)(i / width))) return 0;
         sample_buffer[count++] = bmp_pixel((int)(i % width));
     }
@@ -6420,9 +7042,21 @@ static inline RGBColor bmp_pixel(int x) {
     return color;
 }
 
+// File access for the decoder; the arrow follows the mouse while it reads.
+static int read_image_file(void *file, char *data, int size) {
+    live_poll();
+    return (int)fread(data, 1, size, (FILE *)file);
+}
+static void skip_image_file(void *file, int count) { fseek((FILE *)file, count, SEEK_CUR); }
+static int image_file_ended(void *file) { return feof((FILE *)file) || ferror((FILE *)file); }
+
 static int load_image_to_ram(const char *filename) {
     int width, height;
-    unsigned char *data = stbi_load(filename, &width, &height, NULL, 3);
+    FILE *file = fopen(filename, "rb");
+    if (!file) return 0;
+    stbi_io_callbacks reader = {read_image_file, skip_image_file, image_file_ended};
+    unsigned char *data = stbi_load_from_callbacks(&reader, file, &width, &height, NULL, 3);
+    fclose(file);
     if (!data) return 0;
 
     close_bmp();
@@ -6445,7 +7079,7 @@ static int load_image_to_ram(const char *filename) {
 #endif
 
 static int image_view_left() {
-    return full_screen_view ? 0 : ui_scale();
+    return full_screen_view ? 0 : (skin_on() ? skin_left() + skin_line() : ui_scale());
 }
 
 static int image_view_width() {
@@ -6454,12 +7088,12 @@ static int image_view_width() {
 
 static int image_view_top() {
     if (full_screen_view) return 0;
-    return display_mode->layout == VGA_TEXT ? 6 : (ui_header_bottom + 1) * ui_scale();
+    return display_mode->layout == VGA_TEXT ? 6 : (header_bottom() + 1) * ui_scale();
 }
 
 static int image_view_bottom() {
     if (full_screen_view) return SCREEN_HEIGHT;
-    return display_mode->layout == VGA_TEXT ? SCREEN_HEIGHT - 6 : SCREEN_HEIGHT - ui_footer_height * ui_scale();
+    return display_mode->layout == VGA_TEXT ? SCREEN_HEIGHT - 6 : footer_top() * ui_scale();
 }
 
 static int logical_image_row(int physical_row) {
@@ -6716,7 +7350,7 @@ struct ImageFilter {
             unsigned row_weight = row_weights[i];
             if (!row_weight) continue;
             int row = first + i;
-            if (!(row & 31)) poll_redraw_notice();
+            poll_redraw_notice();
             if (!read_bmp_row(row)) return 0;
             for (int x = 0; x < width; ++x) {
                 const AreaColumn &column = area_columns[x];
@@ -6763,7 +7397,7 @@ struct ImageFilter {
         unsigned last_weight = (unsigned)((end - 1) % image_height) + 1;
         memset(sums, 0, (unsigned)width * sizeof(*sums));
         for (int row = first; row <= last; ++row) {
-            if (!(row & 31)) poll_redraw_notice();
+            poll_redraw_notice();
             if (!read_bmp_row(row)) return 0;
             if (row == last) weight = first == last ? (unsigned)global_img_height : last_weight;
             for (int x = 0; x < width; ++x) {
@@ -6998,7 +7632,7 @@ static int prepare_bmp_indexed_source() {
     }
 #endif
     for (int y = 0; y < global_img_height; ++y) {
-        if (!(y & 7)) poll_redraw_notice();
+        poll_redraw_notice();
         if (!read_bmp_row(y)) {
             free_screen(bmp_indexed_source);
             bmp_indexed_source = NULL;
@@ -7265,7 +7899,7 @@ static int prepare_bmp_canvas(int left, int top, int width, int height, int imag
     float inverse_zoom = 1.0f / zoom;
     prepare_bmp_columns(bmp_canvas_x, canvas_width, inverse_zoom, dither_mode);
     for (int row = 0; row < canvas_height; ++row) {
-        if (!(row & 7)) poll_redraw_notice();
+        poll_redraw_notice();
         int y = bmp_canvas_y + row;
         int slot = (bmp_canvas_first_row + row) % canvas_height;
         ScreenBuffer dest = bmp_canvas + (unsigned long)slot * canvas_width;
@@ -7345,7 +7979,7 @@ static void draw_high_color_image(int dest_x, int left, int top, int width, int 
         prepare_bmp_columns(left, width, inverse, 0);
         int first_y = image_view_top(), last_y = image_view_bottom(), previous = -1;
         for (int screen_y = first_y; screen_y < last_y; ++screen_y) {
-            if (!(screen_y & 7)) poll_redraw_notice();
+            poll_redraw_notice();
             int y = logical_image_row(screen_y - first_y) + pan_y;
             if (y < top || y - top >= height) continue;
             int source_y = (int)(y * inverse);
@@ -7371,7 +8005,7 @@ static void draw_high_color_image(int dest_x, int left, int top, int width, int 
     int end_y = image_view_bottom();
     int previous_y = -1;
     for (int screen_y = start_y; screen_y < end_y; ++screen_y) {
-        if (!(screen_y & 7)) poll_redraw_notice();
+        poll_redraw_notice();
         int y = logical_image_row(screen_y - start_y) + pan_y;
         if (y < top || y - top >= height) continue;
         int source_y = (int)(y * inverse_zoom);
@@ -7592,7 +8226,7 @@ static int begin_scanline_picture(int left, int top, int width, int height, int 
     plan_strip_count = (height + plan_strip_rows - 1) / plan_strip_rows;
     plan_first_row = first_row;
     for (int strip = 0; strip < plan_strip_count; ++strip) {
-        if (!(strip & 7)) poll_redraw_notice();
+        poll_redraw_notice();
         int row = strip * plan_strip_rows + (strip * 3) % plan_strip_rows;
         if (row >= height) row = height - 1;
         int source_y = (int)((top + row) * inverse_zoom);
@@ -7718,7 +8352,7 @@ static void draw_image(int pan_x, int pan_y, float zoom, int dither_mode, ImageS
         unsigned used = 0;
         int row = 0;
         for (; row < height; ++row) {
-            if (!(row & 7)) poll_redraw_notice();
+            poll_redraw_notice();
             int y = top + row, screen_y = image_view_top() + y - pan_y;
             plan_scanline_row(screen_y, used);
             int source_y = (int)(y * inverse);
@@ -7751,7 +8385,7 @@ static void draw_image(int pan_x, int pan_y, float zoom, int dither_mode, ImageS
     int end_y = image_view_bottom();
     int previous_y = -1;
     for (int screen_y = start_y; screen_y < end_y; ++screen_y) {
-        if (!(screen_y & 7)) poll_redraw_notice();
+        poll_redraw_notice();
         int y = logical_image_row(screen_y - start_y) + pan_y;
         if (y < top || y - top >= height) continue;
 
@@ -7821,6 +8455,13 @@ static int can_scroll_view(int pan_x, int pan_y, float zoom, int dither, ImageSa
            abs(pan_x - drawn_pan_x) * 2 <= image_view_width() &&
            abs(pan_y - drawn_pan_y) * 2 <= image_view_bottom() - image_view_top();
 }
+
+// The main loop slides only on banked modes or with the whole picture in RAM.
+static int can_slide_view(int pan_x, int pan_y, float zoom, int dither, ImageSampling sampling) {
+    return (is_banked_mode() || background_buffer) && can_scroll_view(pan_x, pan_y, zoom, dither, sampling);
+}
+
+static const unsigned long arrow_settle_ticks = 14; // 0.8 s after the last arrow key
 
 // Panning: move the picture already on screen by (dx, dy) picture pixels, then
 // draw only the strips that came into view. Returns 0 if a full redraw is needed.
@@ -8659,6 +9300,10 @@ static const char *picture_format(const char *filename) {
 #endif
 }
 
+#ifdef __TURBOC__
+// PICVIEW_TEXT is full: the pages, settings file and repaint code go here.
+#pragma codeseg PVSKIN_TEXT
+#endif
 static void draw_picture_info(const char *filename) {
     char format[48], dimensions[48], position[48];
     sprintf(format, "Format  %.28s", picture_format(filename));
@@ -8670,16 +9315,19 @@ static void draw_picture_info(const char *filename) {
         strcpy(position, "Folder position unavailable");
     }
 
-    if (display_mode->layout == VGA_TEXT) {
+    if (display_mode->layout == VGA_TEXT || skin_on()) {
         int bottom = text_bottom_row();
-        for (int row = 0; row <= bottom; ++row) text_fill(0, row, SCREEN_WIDTH, ' ');
+        for (int row = 0; row <= bottom; ++row) text_fill(0, row, text_columns(), ' ');
         text_frame(0);
         text_print(2, text_title_row, "Image Info");
-        text_print(2, 4, image_basename(filename), 7, SCREEN_WIDTH - 2);
-        text_print(2, 6, format);
-        text_print(2, 8, dimensions);
-        text_print(2, 10, position);
-        text_print(SCREEN_WIDTH - 10, bottom - 1, " Back ", 0x70);
+        text_print(2, 4, image_basename(filename), 7, text_columns() - 2);
+        int step = bottom < 16 ? 1 : 2; // the 320-pixel screens have few rows
+        text_print(2, 4 + step, format);
+        text_print(2, 4 + 2 * step, dimensions);
+        text_print(2, 4 + 3 * step, position);
+        draw_text_settings_button(text_columns() - 10, " Back ", 1);
+        text_print(text_columns() - 10, bottom - 2, " Back ", TEXT_HIGHLIGHT);
+        if (skin_on()) draw_cells(0, 0, text_columns(), bottom + 1);
     } else {
         int width = ui_width();
         draw_ui_rectangle(0, 0, width, ui_height(), LIGHT_GREY);
@@ -8694,8 +9342,8 @@ static void draw_picture_info(const char *filename) {
 }
 
 static int picture_info_back_at(int x, int y) {
-    if (display_mode->layout == VGA_TEXT) {
-        return y / 2 == text_bottom_row() - 1 && text_hit(x, SCREEN_WIDTH - 10, " Back ");
+    if (display_mode->layout == VGA_TEXT || skin_on()) {
+        return text_settings_button_hit(cell_mouse_x(), cell_mouse_y(), text_columns() - 10, " Back ");
     }
     x /= ui_scale();
     y /= ui_scale();
@@ -8709,6 +9357,10 @@ static void draw_browse_warning(int paused) {
         int row = image_view_bottom() / 2 - (paused ? 2 : 1);
         text_fill(1, row, SCREEN_WIDTH - 2, ' ');
         text_print(2, row, browse_warning, 7, SCREEN_WIDTH - 2);
+    } else if (skin_on()) {
+        int left = image_view_left(), y = image_view_bottom() - (paused ? 40 : 20);
+        fill_rectangle(left, y, image_view_width(), 20, BLACK);
+        draw_skin_text(left + 8, y + 2, browse_warning, LIGHT_GREY, SCREEN_WIDTH - left - 8);
     } else {
         int y = image_view_bottom() / ui_scale() - (paused ? 30 : 13);
         fill_ui_rectangle(1, y, ui_width() - 2, 13, BLACK);
@@ -8756,11 +9408,12 @@ static int read_display_defaults(int *dither_mode) {
     if (!file) return 0;
 
     char version[9], extra;
-    long mode, dither, seconds = slide_seconds, hover = setting_hover_effects, scanline = 0;
+    long mode, dither, seconds = slide_seconds, hover = setting_hover_effects, scanline = 0, skin = 0;
     int valid = fscanf(file, "%8s %ld %ld", version, &mode, &dither) == 3;
-    if (valid && !strcmp(version, "PICVIEW4")) {
+    if (valid && (!strcmp(version, "PICVIEW4") || !strcmp(version, "PICVIEW5"))) {
         valid = fscanf(file, " %ld %ld %ld", &seconds, &hover, &scanline) == 3 &&
                 (hover == 0 || hover == 1) && (scanline == 0 || scanline == 1);
+        if (valid && version[7] == '5') valid = fscanf(file, " %ld", &skin) == 1 && (skin == 0 || skin == 1);
     } else if (valid && !strcmp(version, "PICVIEW3")) {
         valid = fscanf(file, " %ld %ld", &seconds, &hover) == 2 && (hover == 0 || hover == 1);
     } else if (valid && !strcmp(version, "PICVIEW2")) {
@@ -8774,6 +9427,7 @@ static int read_display_defaults(int *dither_mode) {
     if (seconds >= minimum_slide_seconds && seconds <= maximum_slide_seconds) slide_seconds = (int)seconds;
     setting_hover_effects = (int)hover;
     scanline_palette = (int)scanline;
+    ui_skin = (int)skin;
     *dither_mode = (int)dither;
     return (int)mode;
 }
@@ -8786,8 +9440,8 @@ static const int config_record_size = 40;
 
 static int save_display_defaults(int mode, int dither_mode) {
     char record[64];
-    int length = sprintf(record, "PICVIEW4 %d %d %d %d %d", mode, dither_mode, slide_seconds,
-                         setting_hover_effects, scanline_palette);
+    int length = sprintf(record, "PICVIEW5 %d %d %d %d %d %d", mode, dither_mode, slide_seconds,
+                         setting_hover_effects, scanline_palette, ui_skin);
     if (length < 0 || length > config_record_size - 1) return 0;
     while (length < config_record_size - 1) record[length++] = ' ';
     record[length++] = '\n';
@@ -8857,7 +9511,7 @@ static void repaint_menu_item(UiMenu menu, int row, int dither_mode, int sync) {
     if (row >= count) return;
     if (display_mode->layout == VGA_TEXT) {
         draw_text_menu_item(menu, row, items[row], dither_mode);
-        present_text_span(text_menu_left(menu) + 1, 4 + row, text_menu_width - 2);
+        present_text_span(text_menu_left(menu) + 1, text_menu_top + row, text_menu_width(menu) - 2);
     } else {
         draw_graphics_menu_item(menu, row, items[row], dither_mode);
         present_graphics_region(graphics_menu_item_bounds(menu, row), sync);
@@ -8882,6 +9536,15 @@ static void repaint_settings_control(int control, int selected, int depth, int d
         return;
     }
 
+    if (settings_in_cells()) {
+        draw_text_settings(selected, depth, dither, message, seconds, saving);
+        MenuBounds pixels = {cell_left() + 8 * box.x, cell_top() + 16 * box.y, 8 * box.width, 16 * box.height};
+        fill_rectangle(pixels.x, pixels.y, pixels.width, pixels.height, BLACK);
+        draw_cells(box.x, box.y, box.width, box.height);
+        present_graphics_region(pixels, sync);
+        return;
+    }
+
     int scale = ui_scale();
     settings_clip_left = box.x * scale;
     settings_clip_top = box.y * scale;
@@ -8899,6 +9562,32 @@ static void repaint_settings_control(int control, int selected, int depth, int d
 // Keep the event loop in a separate 16-bit code segment.
 #pragma codeseg PVMAIN_TEXT
 #endif
+// Move the view for an arrow key (scan code). Returns 0 for any other key.
+static int pan_with_key(int key, int &pan_x, int &pan_y) {
+    switch (key) {
+        case KEY_UP:    pan_y -= 15; return 1;
+        case KEY_DOWN:  pan_y += 15; return 1;
+        case KEY_LEFT:  pan_x -= 15; return 1;
+        case KEY_RIGHT: pan_x += 15; return 1;
+    }
+    return 0;
+}
+
+// Take every arrow key already waiting, so a held key never queues up redraws.
+static void pan_with_waiting_keys(int &pan_x, int &pan_y) {
+    while (kbhit()) {
+        BiosRegs r;
+        memset(&r, 0, sizeof(r));
+        r.x.ax = 0x0100; // look at the next key without taking it
+        bios_interrupt(0x16, &r);
+        unsigned key = (unsigned)r.x.ax & 0xFFFF;
+        if ((key & 0xFF) != 0 && (key & 0xFF) != 0xE0) return;
+        if (!pan_with_key(key >> 8, pan_x, pan_y)) return;
+        getch();
+        getch();
+    }
+}
+
 int main(int argc, char *argv[]) {
 #ifdef __TURBOC__
     locate_image_decoder(argv[0]);
@@ -8954,6 +9643,8 @@ int main(int argc, char *argv[]) {
     // ---> NEW DRAG TRACKING VARIABLES <---
     int is_dragging = 0;
     int drag_preview = 0;
+    int arrow_preview = 0;          // the preview came from the arrow keys
+    unsigned long arrow_ticks = 0;  // when that preview was last drawn
     int drag_start_x = 0, drag_start_y = 0;
     int pan_start_x = 0, pan_start_y = 0;
     // -------------------------------------
@@ -8998,6 +9689,7 @@ int main(int argc, char *argv[]) {
     // Keep the long-lived BMP row and stdio buffer ahead of resizable video allocations.
     free_video_buffers();
 #endif
+    live_begin(-1, -1);
     if (!load_image_to_ram(current_filename)) {
         set_text_mode();
         fprintf(stderr, "Cannot open %s.\n%s\n", current_filename, image_load_error);
@@ -9020,6 +9712,7 @@ int main(int argc, char *argv[]) {
         int restart_slide_timer = 0;
         int view_redraw = 0;
         int zoom_redraw = 0;
+        int arrow_moved = 0;
         if (mode_before_test >= 0) {
             int seconds = display_test_seconds - (int)(elapsed_viewer_ticks(test_started) * 10 / 182);
             if (seconds <= 0) action = UI_SETTINGS_REVERT;
@@ -9051,16 +9744,22 @@ int main(int argc, char *argv[]) {
                 switch(ch) {
                     case KEY_F4: if (!full_screen_view) action = UI_SETTINGS; break;
                     case KEY_F11: action = UI_SLIDESHOW; break;
-                    case KEY_UP:    pan_y -= 15; view_redraw = 1; break;
-                    case KEY_DOWN:  pan_y += 15; view_redraw = 1; break;
+                    case KEY_UP:
+                    case KEY_DOWN:
                     case KEY_LEFT:
-                        if (slideshow) browse_direction = -1;
-                        else { pan_x -= 15; view_redraw = 1; }
+                    case KEY_RIGHT: {
+                        if (slideshow && (ch == KEY_LEFT || ch == KEY_RIGHT)) {
+                            browse_direction = ch == KEY_LEFT ? -1 : 1;
+                            break;
+                        }
+                        int old_x = pan_x, old_y = pan_y;
+                        pan_with_key(ch, pan_x, pan_y);
+                        if (!slideshow) pan_with_waiting_keys(pan_x, pan_y);
+                        clamp_panning(&pan_x, &pan_y, zoom);
+                        // Nothing to draw when the view is already at the edge.
+                        if (pan_x != old_x || pan_y != old_y) arrow_moved = view_redraw = 1;
                         break;
-                    case KEY_RIGHT:
-                        if (slideshow) browse_direction = 1;
-                        else { pan_x += 15; view_redraw = 1; }
-                        break;
+                    }
                     case KEY_PAGE_UP: browse_direction = -1; break;
                     case KEY_PAGE_DOWN: browse_direction = 1; break;
                 }
@@ -9125,7 +9824,17 @@ int main(int argc, char *argv[]) {
                     int ui_mouse_x = mouse_x / ui_scale();
                     int ui_mouse_y = mouse_y / ui_scale();
                     int button = graphics_button_at(ui_mouse_x, ui_mouse_y);
-                    if (mode_before_test >= 0) {
+                    if (settings_in_cells() && (settings_open || mode_before_test >= 0)) {
+                        int previous = selected_mode, previous_depth = selected_depth;
+                        if (action == UI_NONE) {
+                            action = text_settings_click(cell_mouse_x(), cell_mouse_y(), &selected_mode,
+                                                         &selected_depth, mode_before_test >= 0);
+                        }
+                        if (selected_mode != previous || selected_depth != previous_depth) {
+                            settings_message = NULL;
+                            image_needs_redraw = 1;
+                        }
+                    } else if (mode_before_test >= 0) {
                         if (action == UI_NONE) action = display_confirmation_click(ui_mouse_x, ui_mouse_y);
                     } else if (settings_open) {
                         int previous = selected_mode, previous_depth = selected_depth;
@@ -9135,7 +9844,7 @@ int main(int argc, char *argv[]) {
                             settings_message = NULL;
                             image_needs_redraw = 1;
                         }
-                    } else if (!full_screen_view && ui_mouse_y <= ui_header_bottom) {
+                    } else if (!full_screen_view && ui_mouse_y <= header_bottom()) {
                         UiMenu selected = UI_MENU_NONE;
                         if (button == FRAME_CLOSE) action = UI_EXIT;
                         else if (button == FRAME_FILE) selected = UI_MENU_FILE;
@@ -9144,7 +9853,7 @@ int main(int argc, char *argv[]) {
                     } else if (open_menu != UI_MENU_NONE) {
                         action = menu_action_at(open_menu, ui_mouse_x, ui_mouse_y);
                         open_menu = UI_MENU_NONE;
-                    } else if (!full_screen_view && ui_mouse_y >= ui_height() - ui_footer_height) {
+                    } else if (!full_screen_view && ui_mouse_y >= footer_top()) {
                         if (button >= FRAME_ROTATE_LEFT) action = footer_items[button - FRAME_ROTATE_LEFT].action;
                     } else {
                         start_drag = !slideshow;
@@ -9196,6 +9905,18 @@ int main(int argc, char *argv[]) {
             action = UI_NONE;
         } else if (action == UI_HOVER_OFF || action == UI_HOVER_ON) {
             setting_hover_effects = action == UI_HOVER_ON;
+            settings_message = NULL;
+            image_needs_redraw = 1;
+            action = UI_NONE;
+        } else if (action == UI_SKIN_1 || action == UI_SKIN_2) {
+            int skin = action == UI_SKIN_2;
+            if (skin != ui_skin) {
+                ui_skin = skin;
+                // The other skin leaves another space for the picture.
+                min_zoom = zoom = image_fit_zoom();
+                pan_x = pan_y = 0;
+                clamp_panning(&pan_x, &pan_y, zoom);
+            }
             settings_message = NULL;
             image_needs_redraw = 1;
             action = UI_NONE;
@@ -9400,12 +10121,13 @@ int main(int argc, char *argv[]) {
             restart_slide_timer = slideshow;
             release_menu_underlay();
             drawn_view_valid = 0;
+            live_begin(prev_mouse_x, prev_mouse_y);
             if (browse_image(current_filename, browse_direction)) {
                 min_zoom = image_fit_zoom();
                 zoom = min_zoom;
                 pan_x = pan_y = 0;
                 clamp_panning(&pan_x, &pan_y, zoom);
-                is_dragging = 0;
+                is_dragging = drag_preview = 0;
             }
             image_needs_redraw = 1;
         }
@@ -9416,9 +10138,14 @@ int main(int argc, char *argv[]) {
         if (zoom < 1.0f) settled_sampling = IMAGE_AREA;
         else if (zoom != (int)zoom) settled_sampling = IMAGE_BILINEAR;
 
+        // Small moves slide the finished picture; the others need the quick preview when a
+        // full redraw is slow.
+        int slow_redraw = settled_sampling != IMAGE_NEAREST || scanline_enabled() ||
+                          (dither_mode == 2 && (uses_packed_framebuffer() || is_banked_mode()));
+
         if (is_dragging && mouse_click == 1) {
-            if (mouse_x != prev_mouse_x || mouse_y != prev_mouse_y) {
-                
+            // The arrow may already have moved during the last redraw, so always check.
+            {
                 int old_x = pan_x;
                 int old_y = pan_y;
                 pan_x = pan_start_x - (mouse_x - drag_start_x);
@@ -9427,11 +10154,9 @@ int main(int argc, char *argv[]) {
                 clamp_panning(&pan_x, &pan_y, zoom);
 
                 if (pan_x != old_x || pan_y != old_y) {
-                    // Small moves slide the finished picture; only big jumps need the quick preview.
-                    if ((settled_sampling != IMAGE_NEAREST || scanline_enabled() ||
-                         (dither_mode == 2 && (uses_packed_framebuffer() || is_banked_mode()))) &&
-                        (drag_preview || !can_scroll_view(pan_x, pan_y, zoom, dither_mode, settled_sampling))) {
+                    if (slow_redraw && !can_slide_view(pan_x, pan_y, zoom, dither_mode, settled_sampling)) {
                         drag_preview = 1;
+                        arrow_preview = 0;
                     }
                     if (drag_redraw) view_redraw = 1;
                     image_needs_redraw = 1;
@@ -9439,8 +10164,16 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        if (drag_preview && (!is_dragging || (settled_sampling == IMAGE_NEAREST && dither_mode != 2 && !scanline_enabled()))) {
-            drag_preview = 0;
+        if (arrow_moved && slow_redraw && !is_dragging &&
+            (drag_preview || !can_slide_view(pan_x, pan_y, zoom, dither_mode, settled_sampling))) {
+            drag_preview = arrow_preview = 1;
+        }
+
+        // The full picture returns when the button is released, or shortly after the last arrow key.
+        int preview_held = is_dragging || arrow_moved ||
+                           (arrow_preview && elapsed_viewer_ticks(arrow_ticks) < arrow_settle_ticks);
+        if (drag_preview && (!preview_held || (settled_sampling == IMAGE_NEAREST && dither_mode != 2 && !scanline_enabled()))) {
+            drag_preview = arrow_preview = 0;
             if (drag_redraw) view_redraw = 1;
             image_needs_redraw = 1;
         }
@@ -9464,9 +10197,8 @@ int main(int argc, char *argv[]) {
 
         settings_mouse_x = settings_mouse_y = -1;
         if (settings_open && pointer_visible && mouse_installed) {
-            int scale = display_mode->layout == VGA_TEXT ? 1 : ui_scale();
-            settings_mouse_x = mouse_x / scale;
-            settings_mouse_y = mouse_y / (display_mode->layout == VGA_TEXT ? 2 : scale);
+            settings_mouse_x = settings_in_cells() ? cell_mouse_x() : mouse_x / ui_scale();
+            settings_mouse_y = settings_in_cells() ? cell_mouse_y() : mouse_y / ui_scale();
         }
         int next_settings_hover = settings_open ? settings_control_at_mouse() : -1;
         int settings_hover_changed = settings_open && settings_hovered != next_settings_hover;
@@ -9501,6 +10233,7 @@ int main(int argc, char *argv[]) {
                                  drawn_menu == UI_MENU_NONE));
 
         // --- THE RENDER ENGINE ---
+        skin_open_menu = open_menu;
 
         if (!image_needs_redraw && open_menu != drawn_menu) {
             if (redraw_menu_overlay(drawn_menu, open_menu, dither_mode, prev_mouse_x, prev_mouse_y)) {
@@ -9531,25 +10264,28 @@ int main(int argc, char *argv[]) {
                              mode_before_test < 0 && drawn_menu == UI_MENU_NONE && open_menu == UI_MENU_NONE &&
                              !menu_underlay && !slideshow_paused && !browse_warning[0] &&
                              can_scroll_view(pan_x, pan_y, zoom, render_dither, sampling);
+            live_begin(prev_mouse_x, prev_mouse_y);
             if (!scroll_now) page_redraw = is_banked_mode() && begin_banked_frame();
             if (page_redraw) redraw_in_place = 0;
             if (redraw_in_place) {
                 if (is_banked_mode()) {
-                    transfer_banked_cursor(prev_mouse_x, prev_mouse_y, 0);
+                    live_hide();
                     if (menu_underlay) copy_menu_underlay(1);
                 }
                 else restore_background_cursor_rows(prev_mouse_y);
             } else {
                 clear_current_frame();
+                if (is_banked_mode() && !page_redraw) live_owner = LIVE_NONE; // wiped with the screen
             }
             release_menu_underlay();
 
             if (info_open || settings_open || mode_before_test >= 0) drawn_view_valid = 0;
             if (info_open) {
                 draw_picture_info(current_filename);
-            } else if (display_mode->layout == VGA_TEXT && settings_open) {
+            } else if (settings_in_cells() && (settings_open || mode_before_test >= 0)) {
                 draw_text_settings(selected_mode, selected_depth, dither_mode, settings_message,
                                    mode_before_test >= 0 ? confirmation_seconds : 0, save_after_test);
+                if (skin_on()) draw_cells(0, 0, text_columns(), text_row_count());
             } else if (mode_before_test >= 0) {
                 draw_display_confirmation(confirmation_seconds, save_after_test);
             } else if (settings_open) {
@@ -9557,7 +10293,7 @@ int main(int argc, char *argv[]) {
             } else {
                 int show_progress = (render_dither || sampling != IMAGE_NEAREST || (scanline_enabled() && !drag_preview)) && !keep_picture && !page_redraw;
                 if ((!redraw_in_place || zoom_redraw) && display_mode->layout != VGA_TEXT && !full_screen_view) {
-                    if (redraw_in_place) {
+                    if (redraw_in_place && !skin_on()) {
                         fill_ui_rectangle(ui_title_divider + 1, 1, ui_width() - 16 - ui_title_divider,
                                           ui_header_bottom - 1, BLACK);
                     }
@@ -9575,6 +10311,7 @@ int main(int argc, char *argv[]) {
                 }
                 remember_drawn_view(pan_x, pan_y, zoom, render_dither, sampling);
                 redraw_notice_pending = 0;
+                live_end();
                 if (banked_loading_notice.height) finish_dithered_redraw();
                 if (redraw_in_place && zoom_redraw && is_banked_mode()) clear_banked_zoom_margins(pan_x, pan_y, zoom);
 
@@ -9584,10 +10321,16 @@ int main(int argc, char *argv[]) {
                 }
                 draw_browse_warning(slideshow_paused);
                 if (slideshow_paused && display_mode->layout != VGA_TEXT) {
-                    fill_ui_rectangle(4, ui_height() - 16, 50, 13, BLACK);
-                    draw_ui_text(8, ui_height() - 14, "Paused");
+                    if (skin_on()) {
+                        fill_rectangle(4, SCREEN_HEIGHT - 22, 56, 18, BLACK);
+                        draw_skin_text(8, SCREEN_HEIGHT - 21, "Paused", LIGHT_GREY);
+                    } else {
+                        fill_ui_rectangle(4, ui_height() - 16, 50, 13, BLACK);
+                        draw_ui_text(8, ui_height() - 14, "Paused");
+                    }
                 }
             }
+            live_end();
             settings_record_controls = 0;
             settings_hovered = settings_open ? settings_control_at_mouse() : -1;
             if (is_banked_mode()) filter_banked_stretch(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
@@ -9600,6 +10343,7 @@ int main(int argc, char *argv[]) {
                 }
             }
             drawn_menu = open_menu;
+            if (arrow_preview) arrow_ticks = viewer_ticks();
 
             if (background_buffer) copy_screen(background_buffer, screen_buffer, SCREEN_WIDTH, SCREEN_HEIGHT);
             image_needs_redraw = 0;
